@@ -8,6 +8,20 @@
 - 最终 Windows 产物只复制到 `D:\@Software\PushToTelegram\PushToTelegram.exe`，不要复制 `build`、`dist`、PDB 或其他中间产物。
 - `config.json`、`history.db`、`app.log`、本地 Telegram/Bilibili 凭据、Cookie、下载记录和去重记录属于个人运行数据，不要提交或覆盖。
 - 涉及请求频率、随机间隔、投稿去重或 Telegram 推送时，保持现有的低频和防重复行为。
+- B站统一请求入口须将 HTTP 412 转为 BiliRiskControlError，不能等 JSON 错误码解析；初始化与重试路径不得吞掉风控或继续请求，启用 B站目标时沿现有风控流程停止本轮 B站任务，Steam 独立继续。
+
+## Steam 价格追踪
+
+- 正式桌面界面是 app.py 的 Qt Widgets；src/App.tsx 是旧前端，不要只改旧页面后认为正式 EXE 已生效。
+- 粘贴 Steam 链接时先离线解码 URL 中的名称并保存到 SteamTarget.name_hint，再将 game_ref 规范化为 AppID；无自定义名称时，抓取前使用 name_hint，抓取后优先显示正式名称。添加和编辑目标只做离线处理，不能只保存 AppID 后丢弃链接名称。
+- SteamTarget.label 用作自定义显示名称，列表及 Telegram 推送优先显示它；“改名”和编辑中的“显示名称”共用此字段，清空恢复自动名称。抓取不得覆盖自定义名称，原名称保留在提示和搜索中；改名不改变 AppID、价格记录或发送去重。
+- Steam 不设固定轮次冷却，手动、自动和启动检查均可抓取启用的游戏；保留每次请求间隔和发送去重。EXE 同级 steam_history.db 保存价格与最近请求时间，也是个人运行数据，不提交、覆盖或清理。
+- Steam / 小黑盒相邻请求使用独立可配置的最小、最大秒数；未设置过时继承 B站现有配置，不将 10～15 秒写死。B站现有间隔和去重逻辑保持不变。
+- Steam 与视频任务独立抓取，视频 Cookie 初始化、风控或失败不得阻塞 Steam。Telegram 发送共享队列与消息间隔；取消必须覆盖两个任务并保留已成功发送的去重记录。
+- Steam 仅推送现价达到已知史低的游戏（平史低或新史低）；未达史低、史低未知只保存报价与更新界面，失败重试及待发送计数也必须过滤。持续相同报价不重复提醒，确认涨价后再次达到史低可以重新提醒。
+- 桌面“立即抓取”支持仅 B站、仅 Steam 和全部；单独抓取不得请求其他平台，Steam 单独抓取也不得初始化 B站 Cookie。启动与定时检查保持全部范围。
+- 小黑盒搜索接口已验证包含 price.lowest_price_raw / is_lowest / new_lowest；lowest_price 可能按整元取整。按 Steam AppID 匹配、使用精确金额，只采用 price，不能误用 heybox_price 商城报价。名称查询必须唯一同名匹配，不能自动采用第一个模糊结果。
+- 自动化检查用临时业务目录和网络桩，禁止测试向真实 Telegram 发送消息或修改现有游戏冷却记录。
 
 ## 历史打包副本与缓存
 

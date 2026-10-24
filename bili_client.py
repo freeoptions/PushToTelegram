@@ -10,6 +10,7 @@ from pathlib import Path
 import browser_cookie3
 import requests
 from shadowcopy.exceptions import RequiresAdminError
+from task_control import TaskControl
 
 
 MIXIN_KEY_ENC_TAB = [
@@ -60,7 +61,9 @@ class VideoItem:
 
 
 class BiliClient:
-    def __init__(self, cookie: str = "", use_browser_cookie: bool = True, timeout: int = 20) -> None:
+    def __init__(self, cookie: str = "", use_browser_cookie: bool = True, timeout: int = 20, *, control: TaskControl | None = None) -> None:
+        self._control = control or TaskControl()
+        self._control.raise_if_cancelled()
         self._session = requests.Session()
         # B 站本身不需要代理，本机代理不稳定时会导致 SSL EOF 等连接中断。
         self._session.trust_env = False
@@ -110,6 +113,7 @@ class BiliClient:
         scan_complete = False
 
         for _page_index in range(MAX_SYNC_PAGES):
+            self._control.raise_if_cancelled()
             page_videos, total_count = self._fetch_video_page(
                 uid,
                 page=page,
@@ -147,7 +151,7 @@ class BiliClient:
 
             page += 1
             if page_delay > 0:
-                time.sleep(page_delay)
+                self._control.wait(page_delay)
 
         return videos, scan_complete
 
@@ -169,7 +173,7 @@ class BiliClient:
             "order_avoided": "true",
         }
         signed_params = self._sign_wbi(params)
-        response = self._session.get(
+        response = self._get(
             "https://api.bilibili.com/x/space/wbi/arc/search",
             params=signed_params,
             timeout=self._timeout,
@@ -269,13 +273,29 @@ class BiliClient:
     ) -> requests.Response:
         for attempt in range(retry_count + 1):
             try:
-                return self._session.get(url, params=params, timeout=self._timeout)
+                return self._get(url, params=params, timeout=self._timeout)
             except requests.RequestException:
                 if attempt >= retry_count:
                     raise
-                time.sleep(retry_delay)
+                self._control.wait(retry_delay)
 
         raise BiliClientError("B 站请求重试失败")
+
+    def _get(self, url: str, **kwargs) -> requests.Response:
+        self._control.raise_if_cancelled()
+        try:
+            response = self._session.get(url, **kwargs)
+        finally:
+            self._control.raise_if_cancelled()
+        # HTTP 412 can return an HTML block page before any JSON API code.
+        # Raise outside requests' exception hierarchy so bootstrap/retry paths
+        # cannot swallow the block or issue another request in this round.
+        if response.status_code == 412:
+            raise BiliRiskControlError(
+                "B站触发 HTTP 412 风控：服务器拒绝了本次请求。请暂停抓取，稍后再试；"
+                "可先在浏览器确认登录及验证状态，再重新读取 Cookie。"
+            )
+        return response
 
     def _ensure_cookie(self, name: str, value: str) -> None:
         if value:
@@ -283,14 +303,18 @@ class BiliClient:
 
     def _load_browser_cookies(self) -> None:
         for loader in (browser_cookie3.edge, browser_cookie3.chrome, browser_cookie3.brave):
+            self._control.raise_if_cancelled()
             try:
                 cookie_jar = loader(domain_name="bilibili.com")
             except Exception:
+                self._control.raise_if_cancelled()
                 continue
+            self._control.raise_if_cancelled()
             if self._load_cookie_jar(cookie_jar):
                 break
 
         for cookie_file, key_file in _iter_cent_browser_sources():
+            self._control.raise_if_cancelled()
             try:
                 cookie_jar = browser_cookie3.chrome(
                     cookie_file=str(cookie_file),
@@ -298,7 +322,9 @@ class BiliClient:
                     domain_name="bilibili.com",
                 )
             except Exception:
+                self._control.raise_if_cancelled()
                 continue
+            self._control.raise_if_cancelled()
             if self._load_cookie_jar(cookie_jar):
                 break
 
@@ -331,7 +357,7 @@ class BiliClient:
         if self._wbi_keys and (time.time() - self._wbi_key_at) < 3600:
             return self._wbi_keys
 
-        response = self._session.get(
+        response = self._get(
             "https://api.bilibili.com/x/web-interface/nav",
             timeout=self._timeout,
         )
@@ -367,18 +393,23 @@ class BiliClient:
         return f"B 站接口错误 {code}：{message}"
 
 
-def export_browser_cookie_header() -> str:
+def export_browser_cookie_header(*, control: TaskControl | None = None) -> str:
+    control = control or TaskControl()
     for loader in (browser_cookie3.edge, browser_cookie3.chrome, browser_cookie3.brave):
+        control.raise_if_cancelled()
         try:
             cookie_jar = loader(domain_name="bilibili.com")
         except Exception:
+            control.raise_if_cancelled()
             continue
+        control.raise_if_cancelled()
         header = _cookie_jar_to_header(cookie_jar)
         if header:
             return header
 
     cent_errors: list[str] = []
     for cookie_file, key_file in _iter_cent_browser_sources():
+        control.raise_if_cancelled()
         try:
             cookie_jar = browser_cookie3.chrome(
                 cookie_file=str(cookie_file),
@@ -386,12 +417,15 @@ def export_browser_cookie_header() -> str:
                 domain_name="bilibili.com",
             )
         except RequiresAdminError:
+            control.raise_if_cancelled()
             cent_errors.append(f"百分浏览器的 Cookie 数据库当前被占用：{cookie_file.parent.parent.name}")
             continue
         except Exception as exc:
+            control.raise_if_cancelled()
             cent_errors.append(f"百分浏览器读取失败：{exc}")
             continue
 
+        control.raise_if_cancelled()
         header = _cookie_jar_to_header(cookie_jar)
         if header:
             return header

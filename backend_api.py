@@ -10,7 +10,8 @@ from urllib.parse import urlparse
 
 from bili_client import BrowserCookieReadError, export_browser_cookie_header
 from monitor_service import MonitorService
-from settings import AppConfig, UpTarget, YouTubeTarget, ensure_data_dir
+from monitor_coordinator import MonitorCoordinator
+from settings import AppConfig, SteamTarget, UpTarget, YouTubeTarget, ensure_data_dir
 from store import SentVideoStore
 
 
@@ -42,15 +43,33 @@ def _parse_youtube_targets(raw_items: list[dict[str, Any]] | None) -> list[YouTu
     return targets
 
 
-def _config_from_payload(payload: dict[str, Any]) -> AppConfig:
+def _config_from_payload(payload: dict[str, Any], existing: AppConfig | None = None) -> AppConfig:
     request_min = max(0.0, float(payload.get("request_interval_seconds_min", payload.get("request_interval_seconds", 8.0)) or 0.0))
     request_max = max(request_min, float(payload.get("request_interval_seconds_max", payload.get("request_interval_seconds", request_min)) or request_min))
+    previous = existing or AppConfig()
+    steam_items = payload.get("steam_targets", [asdict(t) for t in previous.steam_targets])
+    steam_min = max(0.0, float(payload.get(
+        "steam_request_interval_seconds_min", previous.steam_request_interval_seconds_min if existing else request_min
+    )))
+    steam_max = max(steam_min, float(payload.get(
+        "steam_request_interval_seconds_max", previous.steam_request_interval_seconds_max if existing else request_max
+    )))
+    steam_targets = [
+        SteamTarget.from_input(
+            str(item.get("game_ref", "")), str(item.get("label", "")).strip(),
+            bool(item.get("enabled", True)), name_hint=str(item.get("name_hint", "")),
+        )
+        for item in steam_items or [] if str(item.get("game_ref", "")).strip()
+    ]
 
     return AppConfig(
         bot_token=str(payload.get("bot_token", "")).strip(),
         chat_id=str(payload.get("chat_id", "")).strip(),
         up_targets=_parse_targets(payload.get("up_targets")),
         youtube_targets=_parse_youtube_targets(payload.get("youtube_targets")),
+        steam_targets=steam_targets,
+        steam_request_interval_seconds_min=steam_min,
+        steam_request_interval_seconds_max=steam_max,
         bili_cookie=str(payload.get("bili_cookie", "")).strip(),
         use_browser_cookie=bool(payload.get("use_browser_cookie", True)),
         auto_check_hours=max(0, int(payload.get("auto_check_hours", 0) or 0)),
@@ -74,7 +93,7 @@ class BackendState:
 
     def save_config(self, payload: dict[str, Any]) -> AppConfig:
         with self._lock:
-            config = _config_from_payload(payload)
+            config = _config_from_payload(payload, AppConfig.load())
             config.save()
             return config
 
@@ -93,14 +112,14 @@ class BackendState:
 
     def run_service_action(self, payload: dict[str, Any], action: str) -> dict[str, Any]:
         with self._lock:
-            config = _config_from_payload(payload)
+            config = _config_from_payload(payload, AppConfig.load())
             logs: list[str] = []
             service = MonitorService(config, log=logs.append)
             if action == "test":
                 service.send_test_message()
                 return {"ok": True, "message": "操作：测试 Telegram", "logs": logs}
             if action == "check":
-                result = service.check_updates()
+                result = MonitorCoordinator(config, log=logs.append).check_updates()
                 message = (
                     f"操作：立即检查投稿，结果：成功检查 {result.checked_count} 个目标，"
                     f"失败 {result.failed_count} 个，发送 {result.sent_count} 条链接。"

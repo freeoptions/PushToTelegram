@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from bili_client import BiliClient, VideoItem
 from store import SentVideoStore
+from task_control import TaskControl
 
 
 def make_video(video_id: str, published_at: int) -> VideoItem:
@@ -21,6 +22,7 @@ def make_video(video_id: str, published_at: int) -> VideoItem:
 class BiliPaginationTests(unittest.TestCase):
     def test_fetch_videos_since_walks_until_time_boundary(self) -> None:
         client = BiliClient.__new__(BiliClient)
+        client._control = TaskControl()
         page_one = [make_video(f"BV{i}", 2100 - i) for i in range(30)]
         page_two = [make_video("BV30", 2000), make_video("BV31", 1980)]
 
@@ -37,6 +39,7 @@ class BiliPaginationTests(unittest.TestCase):
 
     def test_fetch_videos_since_stops_at_known_sent_video(self) -> None:
         client = BiliClient.__new__(BiliClient)
+        client._control = TaskControl()
         page_one = [
             make_video("BV-new-2", 2002),
             make_video("BV-new-1", 2001),
@@ -52,6 +55,7 @@ class BiliPaginationTests(unittest.TestCase):
 
     def test_fetch_videos_since_stops_after_ten_pages(self) -> None:
         client = BiliClient.__new__(BiliClient)
+        client._control = TaskControl()
         calls: list[int] = []
 
         def fake_fetch_page(uid: str, *, page: int, page_size: int):

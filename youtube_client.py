@@ -9,6 +9,7 @@ import requests
 from requests import RequestException
 
 from bili_client import VideoItem
+from task_control import TaskControl
 
 
 YOUTUBE_HEADERS = {
@@ -25,7 +26,8 @@ class YouTubeClientError(RuntimeError):
 
 
 class YouTubeClient:
-    def __init__(self, timeout: int = 20) -> None:
+    def __init__(self, timeout: int = 20, *, control: TaskControl | None = None) -> None:
+        self._control = control or TaskControl()
         self._session = requests.Session()
         self._session.headers.update(YOUTUBE_HEADERS)
         self._timeout = timeout
@@ -33,7 +35,7 @@ class YouTubeClient:
     def fetch_recent_videos(self, channel_ref: str, count: int = 10) -> tuple[str, list[VideoItem]]:
         try:
             channel_id = self.resolve_channel_ref(channel_ref)
-            response = self._session.get(
+            response = self._get(
                 "https://www.youtube.com/feeds/videos.xml",
                 params={"channel_id": channel_id},
                 timeout=self._timeout,
@@ -117,7 +119,7 @@ class YouTubeClient:
 
     def _resolve_channel_id_from_page(self, url: str) -> str:
         try:
-            response = self._session.get(url, timeout=self._timeout)
+            response = self._get(url, timeout=self._timeout)
             response.raise_for_status()
         except RequestException as exc:
             raise self._request_error("解析 YouTube 频道页面", exc) from exc
@@ -145,6 +147,14 @@ class YouTubeClient:
                 return match.group(1)
 
         raise YouTubeClientError("无法从该 YouTube 链接解析频道 ID，请改用频道 ID 或官方 RSS 链接。")
+
+    def _get(self, url: str, **kwargs) -> requests.Response:
+        self._control.raise_if_cancelled()
+        try:
+            response = self._session.get(url, **kwargs)
+        finally:
+            self._control.raise_if_cancelled()
+        return response
 
     def _request_error(self, action: str, exc: RequestException) -> YouTubeClientError:
         response = getattr(exc, "response", None)

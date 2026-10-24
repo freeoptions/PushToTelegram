@@ -51,19 +51,24 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from pending_retry_store import PendingTelegramRetryStore
-from settings import APP_DIR, APP_ICON_PATH, AppConfig, BRAND_LOGO_PATH, CHECK_MARK_PATH, LOG_PATH, UpTarget, ensure_data_dir
+from settings import APP_DIR, APP_ICON_PATH, AppConfig, BRAND_LOGO_PATH, CHECK_MARK_PATH, LOG_PATH, SteamTarget, UpTarget, ensure_data_dir
+from steam_client import normalize_game_ref
+from steam_service import format_price
+from steam_store import SteamPriceStore
 from store import SentVideoStore
+from task_control import TaskCancelled, TaskControl
 
 
 APP_NAME = "PushToTelegram"
 APP_WINDOW_TITLE = APP_NAME
-TRAY_TOOLTIP = f"{APP_NAME} - B站投稿监控与推送"
+TRAY_TOOLTIP = f"{APP_NAME} - 投稿与 Steam 降价提醒"
 APP_USER_MODEL_ID = "PushToTelegram.Desktop"
 
 
@@ -108,36 +113,49 @@ class WorkerThread(QThread):
     error_message = Signal(str)
     task_done = Signal(str)
     task_error = Signal(str)
+    cookie_refreshed = Signal(str)
 
     def __init__(self, config: AppConfig, action: str) -> None:
         super().__init__()
         self._config = config
         self._action = action
+        self._control = TaskControl()
+
+    def stop(self) -> None:
+        self._control.cancel()
 
     def run(self) -> None:
         try:
             from monitor_service import MonitorService
+            from monitor_coordinator import MonitorCoordinator
             from bili_client import BiliRiskControlError
 
             def emit_log(message: str) -> None:
                 self.log_message.emit(message)
-                QCoreApplication.processEvents()
 
             def emit_error(message: str) -> None:
                 self.error_message.emit(message)
-                QCoreApplication.processEvents()
 
-            service = MonitorService(self._config, log=emit_log, error_log=emit_error)
+            self._control.raise_if_cancelled()
+            service = MonitorService(self._config, log=emit_log, error_log=emit_error, control=self._control)
+            coordinator = MonitorCoordinator(
+                self._config, log=emit_log, error_log=emit_error, control=self._control,
+                before_video=self._refresh_cookie_before_check,
+            )
             if self._action == "test":
                 success = service.send_test_message()
                 if success:
                     self.task_done.emit("Telegram 测试成功。")
                 else:
                     self.task_done.emit("Telegram 测试已结束，本次失败已跳过。")
-            elif self._action == "check":
-                result = service.check_updates()
+            elif self._action in ("check", "check_bili", "check_steam"):
+                if self._action == "check":
+                    result = coordinator.check_updates()
+                else:
+                    result = coordinator.check_updates(scope=self._action.removeprefix("check_"))
+                platform = {"check": "全部", "check_bili": "B站", "check_steam": "Steam"}[self._action]
                 self.task_done.emit(
-                    f"检查完成：成功检查 {result.checked_count} 个目标，失败 {result.failed_count} 个，发送 {result.sent_count} 条链接。"
+                    f"{platform}检查完成：成功检查 {result.checked_count} 个目标，失败 {result.failed_count} 个，发送 {result.sent_count} 条链接。"
                 )
             elif self._action == "recent":
                 result = service.send_recent_videos()
@@ -145,16 +163,35 @@ class WorkerThread(QThread):
                     f"发送完成：成功检查 {result.checked_count} 个目标，失败 {result.failed_count} 个，发送 {result.sent_count} 条链接。"
                 )
             elif self._action == "retry":
-                result = service.retry_pending_send()
+                result = coordinator.retry_pending_send()
                 self.task_done.emit(
                     f"重试发送完成：发送 {result.sent_count} 条链接，失败 {result.failed_count} 条。"
                 )
             else:
                 raise RuntimeError(f"未知任务类型：{self._action}")
+        except TaskCancelled:
+            self.task_done.emit("当前抓取已中止。")
         except BiliRiskControlError as exc:
             self.task_error.emit(f"__BILI_RISK__{exc}")
         except Exception as exc:
             self.task_error.emit(str(exc))
+
+    def _refresh_cookie_before_check(self) -> None:
+        from bili_client import export_browser_cookie_header
+
+        try:
+            cookie_header = export_browser_cookie_header(control=self._control)
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            self.log_message.emit(f"检查前自动读取浏览器 Cookie 失败：{exc}，将继续使用当前 Cookie。")
+            return
+        self._control.raise_if_cancelled()
+        if cookie_header:
+            self._config.bili_cookie = cookie_header
+            self.cookie_refreshed.emit(cookie_header)
+        else:
+            self.log_message.emit("检查前没有从浏览器读取到 B 站 Cookie，将继续使用当前 Cookie。")
 
 
 class PlainTextEdit(QTextEdit):
@@ -346,6 +383,7 @@ class BiliPulseWindow(QMainWindow):
         self._already_running = False
 
         self.config = AppConfig.load()
+        self._steam_targets = list(self.config.steam_targets)
         self.logger = self._setup_logger()
         self.icon_path, self.brand_logo_path, self.check_icon_path = self._ensure_assets()
         self.auto_timer = QTimer(self)
@@ -368,7 +406,7 @@ class BiliPulseWindow(QMainWindow):
         self._schedule_auto_check(log_message=False)
 
         self.log("软件已启动。")
-        self.log("请先填写 Telegram 配置和 UP 主 UID。")
+        QTimer.singleShot(0, self._check_on_startup)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -463,7 +501,7 @@ class BiliPulseWindow(QMainWindow):
         text_wrap.setSpacing(2)
         title = QLabel(APP_NAME)
         title.setObjectName("topbarTitle")
-        subtitle = QLabel("B 站投稿提醒工具")
+        subtitle = QLabel("投稿与 Steam 降价提醒")
         subtitle.setObjectName("topbarSubtitle")
         text_wrap.addWidget(title)
         text_wrap.addWidget(subtitle)
@@ -476,14 +514,24 @@ class BiliPulseWindow(QMainWindow):
 
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("searchEdit")
-        self.search_edit.setPlaceholderText("搜索 UP、UID、拼音或首字母")
+        self.search_edit.setPlaceholderText("搜索 UP、游戏、ID 或拼音")
         self.search_edit.setFixedWidth(290)
         self.search_edit.textChanged.connect(self._apply_search_filter)
 
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(12)
-        self.top_check_button = self._button("立即检查投稿", "primary", self.check_updates)
+        self.top_check_button = self._button("立即抓取", "primary", lambda: None)
+        check_menu = QMenu(self.top_check_button)
+        for label, callback in (
+            ("仅抓取 B站", self.check_bili_updates),
+            ("仅抓取 Steam", self.check_steam_updates),
+            ("抓取全部", self.check_updates),
+        ):
+            check_action = check_menu.addAction(label)
+            check_action.triggered.connect(callback)
+        self.top_check_button.setMenu(check_menu)
+        self.top_check_button.setToolTip("选择仅抓取 B站、仅抓取 Steam，或抓取全部监控目标")
         self.retry_send_button = self._button("重试发送", "warm", self.retry_pending_send)
         self.export_button = self._button("导出配置", "soft", self.export_config)
         self.top_check_button.setMinimumWidth(142)
@@ -817,10 +865,14 @@ class BiliPulseWindow(QMainWindow):
         self.snapshot_auto.setObjectName("statusText")
         self.snapshot_request = QLabel("请求节奏：--")
         self.snapshot_request.setObjectName("statusText")
+        self.stop_check_button = self._button("中止抓取", "warm", self.stop_current_check)
+        self.stop_check_button.setEnabled(False)
+        self.stop_check_button.setToolTip("中止本次抓取；已发出的网络请求需等待返回或超时")
         card.layout().addWidget(pill)
         card.layout().addWidget(self.snapshot_targets)
         card.layout().addWidget(self.snapshot_auto)
         card.layout().addWidget(self.snapshot_request)
+        card.layout().addWidget(self.stop_check_button)
         return card
 
     def _build_metrics_panel(self) -> QWidget:
@@ -933,10 +985,16 @@ class BiliPulseWindow(QMainWindow):
         head = QHBoxLayout()
         head.setContentsMargins(22, 18, 22, 18)
         head.setSpacing(12)
-        title = QLabel("UP 主列表")
-        title.setObjectName("cardTitle")
-        self.add_up_button = self._button("添加", "accent", self.add_up_target, compact=True)
+        self.source_tabs = QTabWidget()
+        self.source_tabs.setObjectName("sourceTabs")
+        bili_page = QWidget()
+        steam_page = QWidget()
+        self.source_tabs.addTab(bili_page, "B站")
+        self.source_tabs.addTab(steam_page, "Steam")
+        self.add_up_button = self._button("添加", "accent", self._add_source_target, compact=True)
         self.add_up_button.setMinimumWidth(72)
+        title = QLabel("监控目标")
+        title.setObjectName("cardTitle")
         head.addWidget(title)
         head.addStretch(1)
         head.addWidget(self.add_up_button)
@@ -963,7 +1021,31 @@ class BiliPulseWindow(QMainWindow):
         for column in range(5):
             self.up_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
         self.up_table.itemChanged.connect(self._sync_up_text_from_table)
-        layout.addWidget(self.up_table, 1)
+        bili_layout = QVBoxLayout(bili_page)
+        bili_layout.setContentsMargins(0, 0, 0, 0)
+        bili_layout.addWidget(self.up_table)
+        steam_layout = QVBoxLayout(steam_page)
+        steam_layout.setContentsMargins(0, 0, 0, 0)
+        steam_layout.setSpacing(0)
+        self.steam_info_label = QLabel("Steam：每次请求按设置间隔执行")
+        self.steam_info_label.setObjectName("steamInfo")
+        self.steam_info_label.setWordWrap(True)
+        steam_layout.addWidget(self.steam_info_label)
+        self.steam_table = QTableWidget(0, 8)
+        self.steam_table.setObjectName("upTable")
+        self.steam_table.setHorizontalHeaderLabels(["游戏", "AppID", "原价", "现价", "史低", "状态", "监控", "操作"])
+        self.steam_table.verticalHeader().setVisible(False)
+        self.steam_table.setShowGrid(False)
+        self.steam_table.setWordWrap(False)
+        self.steam_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.steam_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.steam_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.steam_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in range(1, 8):
+            self.steam_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        steam_layout.addWidget(self.steam_table, 1)
+        layout.addWidget(self.source_tabs, 1)
+        self.source_tabs.currentChanged.connect(self._source_tab_changed)
         QTimer.singleShot(0, self._resize_up_table_columns)
 
         self.up_text = self._text_edit("在这里维护要监控的 UP 主列表，每行一个，支持 UID|备注。")
@@ -1034,6 +1116,8 @@ class BiliPulseWindow(QMainWindow):
         self.first_sync_spin = self._stepper_int(1, 30)
         self.request_gap_min_spin = self._stepper_float(0.0, 60.0, 0.5, 1)
         self.request_gap_max_spin = self._stepper_float(0.0, 60.0, 0.5, 1)
+        self.steam_gap_min_spin = self._stepper_float(0.0, 3600.0, 0.5, 1)
+        self.steam_gap_max_spin = self._stepper_float(0.0, 3600.0, 0.5, 1)
         self.message_interval_spin = self._stepper_float(0.0, 60.0, 0.5, 1)
         for stepper in (
             self.auto_hours_spin,
@@ -1041,6 +1125,8 @@ class BiliPulseWindow(QMainWindow):
             self.first_sync_spin,
             self.request_gap_min_spin,
             self.request_gap_max_spin,
+            self.steam_gap_min_spin,
+            self.steam_gap_max_spin,
             self.message_interval_spin,
         ):
             stepper.hide()
@@ -1049,6 +1135,8 @@ class BiliPulseWindow(QMainWindow):
         self.fetch_count_display = self._settings_display_edit()
         self.first_sync_display = self._settings_display_edit()
         self.request_range_display = self._settings_display_edit()
+        self.steam_request_display = self._settings_display_edit()
+        self.steam_request_display.setToolTip("Steam 和小黑盒相邻请求之间的随机间隔，可输入单个秒数或范围，例如 10 - 15 秒")
         self.cookie_mode_button = self._button("浏览器优先", "soft", self._toggle_cookie_mode)
 
         for edit in (
@@ -1056,6 +1144,7 @@ class BiliPulseWindow(QMainWindow):
             self.fetch_count_display,
             self.first_sync_display,
             self.request_range_display,
+            self.steam_request_display,
         ):
             edit.editingFinished.connect(self._apply_settings_display_edits)
 
@@ -1067,8 +1156,13 @@ class BiliPulseWindow(QMainWindow):
         self._add_form_field(grid, 0, 0, "自动检查", self.auto_hours_display)
         self._add_form_field(grid, 0, 1, "首次/补发条数", self.fetch_count_display)
         self._add_form_field(grid, 0, 2, "首轮同步", self.first_sync_display)
-        self._add_form_field(grid, 0, 3, "请求间隔", self.request_range_display)
+        self._add_form_field(grid, 0, 3, "B站请求间隔", self.request_range_display)
         self._add_form_field(grid, 0, 4, "Cookie", self.cookie_mode_button)
+        self._add_form_field(grid, 1, 0, "Steam 请求间隔（秒）", self.steam_request_display, span=2)
+        steam_note = QLabel("Steam 按设置的请求间隔抓取，B站独立检查。")
+        steam_note.setObjectName("cardDesc")
+        steam_note.setWordWrap(True)
+        grid.addWidget(steam_note, 1, 2, 1, 3)
 
         self.check_button = self.top_check_button
         return card
@@ -1258,6 +1352,195 @@ class BiliPulseWindow(QMainWindow):
         layout.addWidget(value_widget)
         parent.layout().addWidget(row)
         return value_widget
+
+    def _source_tab_changed(self, _index: int) -> None:
+        self._apply_search_filter()
+        self._resize_up_table_columns()
+
+    def _add_source_target(self) -> None:
+        if self.source_tabs.currentIndex() == 1:
+            self._edit_steam_target()
+        else:
+            self.add_up_target()
+
+    def _edit_steam_target(self, row: int | None = None) -> None:
+        if self._busy:
+            return
+        target = self._steam_targets[row] if row is not None else SteamTarget("")
+        dialog = QDialog(self)
+        dialog.setObjectName("configDialog")
+        dialog.setWindowTitle("添加 Steam 游戏" if row is None else "编辑 Steam 游戏")
+        dialog.setMinimumWidth(540)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(22, 22, 22, 20)
+        layout.setSpacing(16)
+        title = QLabel(dialog.windowTitle())
+        title.setObjectName("dialogTitle")
+        layout.addWidget(title)
+        desc = QLabel("粘贴 Steam 商店链接会立即显示链接中的游戏名，无需联网。也支持 AppID 或完整游戏名。\n显示名称可填写中文名；留空时使用自动获取的名称。")
+        desc.setObjectName("dialogDesc")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+        panel = QFrame()
+        panel.setObjectName("configDialogPanel")
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(18, 18, 18, 18)
+        ref_input = self._line_edit("Steam 商店链接、AppID 或完整游戏名")
+        ref_input.setText(target.game_ref)
+        label_input = self._line_edit("可填写中文名，留空使用自动获取的名称")
+        label_input.setText(target.label)
+        label_input.setMaxLength(100)
+        enabled = QCheckBox("启用监控")
+        enabled.setObjectName("softCheck")
+        enabled.setChecked(target.enabled)
+        self._add_form_field(grid, 0, 0, "游戏", ref_input)
+        self._add_form_field(grid, 1, 0, "显示名称", label_input)
+        grid.addWidget(enabled, 2, 0)
+        layout.addWidget(panel)
+        actions = QHBoxLayout()
+
+        def save() -> None:
+            try:
+                ref = normalize_game_ref(ref_input.text())
+                if any(
+                    i != row and normalize_game_ref(t.game_ref).casefold() == ref.casefold()
+                    for i, t in enumerate(self._steam_targets)
+                ):
+                    raise ValueError("这个游戏已经在列表中。")
+            except ValueError as exc:
+                QMessageBox.warning(dialog, "无法保存", str(exc))
+                return
+            item = SteamTarget.from_input(
+                ref_input.text(), label_input.text().strip(), enabled.isChecked(),
+                name_hint=target.name_hint if ref == target.game_ref else "",
+            )
+            if row is None:
+                self._steam_targets.append(item)
+                selected = len(self._steam_targets) - 1
+            else:
+                self._steam_targets[row] = item
+                selected = row
+            self._refresh_steam_table()
+            self.steam_table.selectRow(selected)
+            self.steam_table.scrollToItem(self.steam_table.item(selected, 0))
+            self._refresh_summary()
+            self._schedule_config_autosave()
+            dialog.accept()
+
+        def delete() -> None:
+            if QMessageBox.question(
+                dialog, "删除 Steam 游戏", f"确定删除「{target.label or target.game_ref}」吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            self._steam_targets.pop(row)
+            self._refresh_steam_table()
+            self._refresh_summary()
+            self._schedule_config_autosave()
+            dialog.accept()
+
+        if row is not None:
+            actions.addWidget(self._button("删除", "danger", delete))
+        actions.addStretch(1)
+        actions.addWidget(self._button("取消", "soft", dialog.reject))
+        actions.addWidget(self._button("保存", "primary", save))
+        layout.addLayout(actions)
+        dialog.exec()
+
+    def _rename_steam_target(self, row: int) -> None:
+        if self._busy or not 0 <= row < len(self._steam_targets):
+            return
+        target = self._steam_targets[row]
+        quote = self._steam_snapshots.get(target.game_ref, {})
+        name, accepted = QInputDialog.getText(
+            self, "修改游戏名称", "显示名称（留空恢复自动名称）：",
+            text=target.label or quote.get("name") or target.name_hint,
+        )
+        if not accepted:
+            return
+        name = name.strip()
+        if len(name) > 100:
+            QMessageBox.warning(self, "名称过长", "游戏名称最多 100 个字符。")
+            return
+        target.label = name
+        self._refresh_steam_table()
+        self.steam_table.selectRow(row)
+        self.steam_table.scrollToItem(self.steam_table.item(row, 0))
+        self._refresh_summary()
+        self._schedule_config_autosave()
+
+    def _refresh_steam_table(self) -> None:
+        try:
+            self._steam_snapshots, self._steam_last_request = SteamPriceStore.read_snapshot()
+            self._steam_state_error = False
+        except Exception as exc:
+            self._steam_snapshots, self._steam_last_request = {}, 0.0
+            self._steam_state_error = True
+            self.log_error(f"Steam：无法读取本地价格记录，未改动原有记录。{exc}")
+        selected = self.steam_table.currentRow()
+        scroll = self.steam_table.verticalScrollBar().value()
+        self.steam_table.setRowCount(0)
+        for row, target in enumerate(self._steam_targets):
+            self.steam_table.insertRow(row)
+            quote = self._steam_snapshots.get(target.game_ref, {})
+            name = quote.get("name") or target.name_hint
+            title = target.label or name or ("待获取名称" if target.game_ref.isdigit() else target.game_ref)
+            values = [
+                title, str(quote.get("appid") or (target.game_ref if target.game_ref.isdigit() else "待匹配")),
+                format_price(quote.get("regular")), format_price(quote.get("current")),
+                format_price(quote.get("lowest")), quote.get("low_status", "待抓取"),
+                "启用" if target.enabled else "停用", "",
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | (
+                    Qt.AlignmentFlag.AlignLeft if column == 0 else Qt.AlignmentFlag.AlignCenter
+                ))
+                tooltip = f"{title}\n{target.game_ref}"
+                if name and name != title:
+                    tooltip += f"\n原名称：{name}"
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, f"{name or ''} {target.name_hint}")
+                if quote.get("checked_at"):
+                    tooltip += "\n最近抓取：" + datetime.fromtimestamp(quote["checked_at"]).strftime("%Y-%m-%d %H:%M:%S")
+                item.setToolTip(tooltip + "\n史低参考小黑盒 Steam 价格记录")
+                if not target.enabled:
+                    item.setForeground(QColor("#94a3b8"))
+                elif column == 5 and quote.get("low_status") in ("新史低", "平史低"):
+                    item.setForeground(QColor("#047857"))
+                self.steam_table.setItem(row, column, item)
+            cell = QWidget()
+            cell.setObjectName("tableActionCell")
+            buttons = QHBoxLayout(cell)
+            buttons.setContentsMargins(4, 7, 4, 7)
+            rename = self._button("改名", "ghost", lambda checked=False, r=row: self._rename_steam_target(r), compact=True)
+            rename.setObjectName("tableActionButton")
+            buttons.addWidget(rename)
+            edit = self._button("编辑", "ghost", lambda checked=False, r=row: self._edit_steam_target(r), compact=True)
+            edit.setObjectName("tableActionButton")
+            buttons.addWidget(edit)
+            self.steam_table.setCellWidget(row, 7, cell)
+            self.steam_table.setRowHeight(row, 52)
+        if 0 <= selected < self.steam_table.rowCount():
+            self.steam_table.selectRow(selected)
+        self.steam_table.verticalScrollBar().setValue(scroll)
+        self._refresh_steam_info()
+        self._apply_search_filter()
+
+    def _refresh_steam_info(self) -> None:
+        if not self._steam_targets:
+            text = "暂无游戏，点击“添加”粘贴 Steam 商店链接或 AppID。"
+        elif getattr(self, "_steam_state_error", False):
+            text = "Steam：本地价格记录读取失败，请查看日志。"
+        else:
+            last = getattr(self, "_steam_last_request", 0.0)
+            if last:
+                checked = datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M")
+                text = f"Steam：最近抓取 {checked} · 按设置间隔请求"
+            else:
+                text = "Steam：尚未抓取 · 按设置间隔请求"
+        self.steam_info_label.setText(text)
 
     def add_up_target(self) -> None:
         uid, ok = QInputDialog.getText(self, "添加 UP 主", "请输入 UP 主 UID：")
@@ -1605,6 +1888,17 @@ class BiliPulseWindow(QMainWindow):
             )
             search_index = build_search_index(row_text)
             self.up_table.setRowHidden(row, bool(keyword and keyword not in search_index))
+        if hasattr(self, "steam_table"):
+            for row in range(self.steam_table.rowCount()):
+                text = " ".join(
+                    self.steam_table.item(row, col).text()
+                    for col in range(self.steam_table.columnCount())
+                    if self.steam_table.item(row, col)
+                )
+                name_item = self.steam_table.item(row, 0)
+                if name_item:
+                    text += " " + (name_item.data(Qt.ItemDataRole.UserRole) or "")
+                self.steam_table.setRowHidden(row, bool(keyword and keyword not in build_search_index(text)))
 
     def _toggle_cookie_mode(self) -> None:
         self.browser_cookie_checkbox.setChecked(not self.browser_cookie_checkbox.isChecked())
@@ -1617,6 +1911,10 @@ class BiliPulseWindow(QMainWindow):
         if request_numbers:
             self.request_gap_min_spin.setValue(request_numbers[0])
             self.request_gap_max_spin.setValue(request_numbers[1] if len(request_numbers) > 1 else request_numbers[0])
+        steam_numbers = self._numbers_from_text(self.steam_request_display.text())
+        if steam_numbers:
+            self.steam_gap_min_spin.setValue(steam_numbers[0])
+            self.steam_gap_max_spin.setValue(steam_numbers[1] if len(steam_numbers) > 1 else steam_numbers[0])
         if hasattr(self, "message_interval_display"):
             self.message_interval_spin.setValue(
                 self._first_number(self.message_interval_display.text(), default=self.message_interval_spin.value())
@@ -1663,6 +1961,38 @@ class BiliPulseWindow(QMainWindow):
                 color: #142033;
                 font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI";
                 font-size: 10pt;
+            }}
+            QTabWidget#sourceTabs::pane {{
+                border: none;
+                border-top: 1px solid #e5ebf2;
+                background: #ffffff;
+            }}
+            QTabWidget#sourceTabs QTabBar::tab {{
+                color: #64748b;
+                background: #f2f5fa;
+                border: 1px solid #e1e7f0;
+                border-bottom: none;
+                border-top-left-radius: 7px;
+                border-top-right-radius: 7px;
+                padding: 9px 22px;
+                margin-left: 8px;
+                min-width: 48px;
+            }}
+            QTabWidget#sourceTabs QTabBar::tab:selected {{
+                color: #155e75;
+                background: #eaf5fc;
+                border-color: #bfdce9;
+                font-weight: 600;
+            }}
+            QTabWidget#sourceTabs QTabBar::tab:hover {{
+                color: #155e75;
+                background: #edf5fc;
+            }}
+            QLabel#steamInfo {{
+                color: #52667b;
+                background: #f4f8fc;
+                padding: 9px 12px;
+                font-size: 9pt;
             }}
             QFrame#topbar {{
                 background: #ffffff;
@@ -2303,15 +2633,19 @@ class BiliPulseWindow(QMainWindow):
         self.first_sync_spin.setValue(self.config.first_sync_count)
         self.request_gap_min_spin.setValue(self.config.request_interval_seconds_min)
         self.request_gap_max_spin.setValue(self.config.request_interval_seconds_max)
+        self.steam_gap_min_spin.setValue(self.config.steam_request_interval_seconds_min)
+        self.steam_gap_max_spin.setValue(self.config.steam_request_interval_seconds_max)
         self.message_interval_spin.setValue(getattr(self.config, "message_interval_seconds", 1.5))
         self.export_dir_edit.setText(self.config.export_dir)
+        self._refresh_steam_table()
         self._set_status_text("等待操作")
         self._refresh_retry_button()
 
     def _refresh_summary(self) -> None:
         bili_count = self._count_up_targets()
         youtube_count = self._count_youtube_targets()
-        count = bili_count + youtube_count
+        steam_count = sum(t.enabled for t in self._steam_targets)
+        count = bili_count + youtube_count + steam_count
         auto_text = "已关闭" if self.auto_hours_spin.value() == 0 else f"每 {int(self.auto_hours_spin.value())} 小时"
         fetch_text = f"{int(self.fetch_count_spin.value())} 条"
         request_min = self.request_gap_min_spin.value()
@@ -2344,6 +2678,10 @@ class BiliPulseWindow(QMainWindow):
             self._set_display_text(self.first_sync_display, f"{int(self.first_sync_spin.value())} 条")
         if hasattr(self, "request_range_display"):
             self._set_display_text(self.request_range_display, request_text)
+        if hasattr(self, "steam_request_display"):
+            minimum = self.steam_gap_min_spin.value()
+            maximum = max(minimum, self.steam_gap_max_spin.value())
+            self._set_display_text(self.steam_request_display, f"{minimum:g} - {maximum:g} 秒")
         if hasattr(self, "message_interval_display"):
             self._set_display_text(self.message_interval_display, message_text)
         if hasattr(self, "cookie_mode_button"):
@@ -2351,7 +2689,9 @@ class BiliPulseWindow(QMainWindow):
 
     def _pending_retry_count(self) -> int:
         try:
-            return len(PendingTelegramRetryStore().load_items())
+            video_count = len(PendingTelegramRetryStore().load_items())
+            game_refs = {t.game_ref for t in getattr(self, "_steam_targets", []) if t.enabled}
+            return video_count + SteamPriceStore.pending_count(game_refs)
         except Exception:
             return 0
 
@@ -2494,8 +2834,37 @@ class BiliPulseWindow(QMainWindow):
         self._start_task("test", "正在测试 Telegram...")
 
     def check_updates(self) -> None:
-        self._refresh_cookie_before_check()
-        self._start_task("check", "正在检查最新投稿...")
+        self._start_task("check", "正在检查投稿与 Steam 价格...")
+
+    def check_bili_updates(self) -> None:
+        self._start_task("check_bili", "正在单独检查 B站投稿...")
+
+    def check_steam_updates(self) -> None:
+        self._start_task("check_steam", "正在单独检查 Steam 价格...")
+
+    def _check_on_startup(self) -> None:
+        if self._busy:
+            return
+        if not (
+            self.config.bot_token
+            and self.config.chat_id
+            and (
+                any(target.enabled for target in self.config.up_targets) or self.config.youtube_targets
+                or any(target.enabled for target in self.config.steam_targets)
+            )
+        ):
+            self.log("启动检查已跳过：请先填写 Telegram 配置并启用监控目标。")
+            return
+        self.log("启动后自动检查监控目标。")
+        self.check_updates()
+
+    def stop_current_check(self) -> None:
+        if not self._busy or self._worker is None or self._worker._action not in ("check", "check_bili", "check_steam", "recent"):
+            return
+        self._worker.stop()
+        self.stop_check_button.setEnabled(False)
+        self._set_status_text("正在中止抓取...")
+        self.log("已请求中止抓取；正在进行的网络请求需等待返回或超时。")
 
     def send_recent_videos(self) -> None:
         self._start_task("recent", "正在发送最近投稿...")
@@ -2544,6 +2913,13 @@ class BiliPulseWindow(QMainWindow):
                 },
                 "youtube": {
                     "youtube_targets": [asdict(item) for item in config.youtube_targets],
+                },
+                "steam": {
+                    "steam_targets": [asdict(item) for item in config.steam_targets],
+                    "request_interval_seconds_min": config.steam_request_interval_seconds_min,
+                    "request_interval_seconds_max": config.steam_request_interval_seconds_max,
+                    "quotes": SteamPriceStore.read_snapshot()[0],
+                    "last_request_at": SteamPriceStore.read_snapshot()[1],
                 },
                 "push_settings": {
                     "auto_check_hours": config.auto_check_hours,
@@ -2620,16 +2996,9 @@ class BiliPulseWindow(QMainWindow):
         self._set_status_text(status_text)
         self.log(log_message)
 
-    def _refresh_cookie_before_check(self) -> bool:
-        cookie_header = self._read_browser_cookie_header(show_errors=False)
-        if not cookie_header:
-            return False
-        self._apply_browser_cookie_header(
-            cookie_header,
-            status_text="已刷新浏览器 Cookie",
-            log_message="检查前已自动读取浏览器 Cookie。",
-        )
-        return True
+    def _handle_cookie_refreshed(self, cookie_header: str) -> None:
+        self.cookie_text.setPlainText(cookie_header)
+        self.log("检查前已自动读取浏览器 Cookie。")
 
     def fill_browser_cookie(self) -> bool:
         cookie_header = self._read_browser_cookie_header(show_errors=True)
@@ -2688,9 +3057,12 @@ class BiliPulseWindow(QMainWindow):
             return
 
         self._busy = True
+        self.auto_timer.stop()
         self._set_controls_enabled(False)
         self._set_status_text(status)
         self._worker = WorkerThread(config, action)
+        self.stop_check_button.setEnabled(action in ("check", "check_bili", "check_steam", "recent"))
+        self._worker.cookie_refreshed.connect(self._handle_cookie_refreshed)
         self._worker.log_message.connect(self.log)
         self._worker.error_message.connect(self.log_error)
         self._worker.task_done.connect(self._handle_task_done)
@@ -2717,23 +3089,27 @@ class BiliPulseWindow(QMainWindow):
 
     def _handle_worker_finished(self) -> None:
         self._busy = False
+        self.stop_check_button.setEnabled(False)
         self._set_controls_enabled(True)
         if self._worker is not None:
             self._worker.deleteLater()
             self._worker = None
         self._refresh_retry_button()
+        self._refresh_steam_table()
+        self._refresh_summary()
 
     def _collect_config(self, require_targets: bool) -> AppConfig:
         targets = self._parse_targets(self.up_text.toPlainText())
         youtube_targets = self._parse_youtube_targets(self.youtube_text.toPlainText())
-        if require_targets and not targets and not youtube_targets:
-            raise ValueError("请至少填写一个 B站 UP 或 YouTube 频道。")
+        if require_targets and not targets and not youtube_targets and not any(t.enabled for t in self._steam_targets):
+            raise ValueError("请至少填写一个 B站 UP、YouTube 频道或 Steam 游戏。")
 
         return AppConfig(
             bot_token=self.token_edit.text().strip(),
             chat_id=self.chat_id_edit.text().strip(),
             up_targets=targets,
             youtube_targets=youtube_targets,
+            steam_targets=list(self._steam_targets),
             bili_cookie=self.cookie_text.toPlainText().strip(),
             use_browser_cookie=self.browser_cookie_checkbox.isChecked(),
             auto_check_hours=int(self.auto_hours_spin.value()),
@@ -2741,6 +3117,8 @@ class BiliPulseWindow(QMainWindow):
             first_sync_count=int(self.first_sync_spin.value()),
             request_interval_seconds_min=round(self.request_gap_min_spin.value(), 1),
             request_interval_seconds_max=round(max(self.request_gap_min_spin.value(), self.request_gap_max_spin.value()), 1),
+            steam_request_interval_seconds_min=round(self.steam_gap_min_spin.value(), 1),
+            steam_request_interval_seconds_max=round(max(self.steam_gap_min_spin.value(), self.steam_gap_max_spin.value()), 1),
             message_interval_seconds=round(self.message_interval_spin.value(), 1),
             export_dir=self.export_dir_edit.text().strip(),
         )
@@ -2798,7 +3176,7 @@ class BiliPulseWindow(QMainWindow):
             self.log("自动检查到点，但当前有任务在执行，本次跳过。")
             return
         self.log("触发自动检查。")
-        self._start_task("check", "正在自动检查最新投稿...")
+        self._start_task("check", "正在自动检查监控目标...")
 
     def _set_controls_enabled(self, enabled: bool) -> None:
         buttons = [
@@ -2826,12 +3204,19 @@ class BiliPulseWindow(QMainWindow):
             self.first_sync_spin,
             self.request_gap_min_spin,
             self.request_gap_max_spin,
+            self.steam_gap_min_spin,
+            self.steam_gap_max_spin,
             self.message_interval_spin,
         ]
         for button in buttons:
             button.setEnabled(enabled)
         for stepper in steppers:
             stepper.setEnabled(enabled)
+        for edit in (
+            self.auto_hours_display, self.fetch_count_display, self.first_sync_display,
+            self.request_range_display, self.steam_request_display,
+        ):
+            edit.setReadOnly(not enabled)
         self._refresh_retry_button()
 
     @staticmethod

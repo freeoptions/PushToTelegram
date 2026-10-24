@@ -9,6 +9,7 @@ from bili_client import BiliClient, BiliClientError, BiliRiskControlError, Video
 from pending_retry_store import PendingTelegramRetryStore, PendingVideoItem
 from settings import AppConfig
 from store import SentVideo, SentVideoStore
+from task_control import TaskCancelled, TaskControl
 from telegram_client import TelegramClient, TelegramError, build_batch_video_message
 from youtube_client import YouTubeClient, YouTubeClientError
 
@@ -30,10 +31,14 @@ class MonitorService:
         config: AppConfig,
         log: LogFunc | None = None,
         error_log: LogFunc | None = None,
+        control: TaskControl | None = None,
+        telegram_client: TelegramClient | None = None,
     ) -> None:
         self._config = config
         self._log = log or (lambda _: None)
         self._error_log = error_log or self._log
+        self._control = control or TaskControl()
+        self._telegram_client = telegram_client
 
     def send_test_message(self) -> bool:
         telegram = self._build_telegram_client()
@@ -76,6 +81,7 @@ class MonitorService:
         return result
 
     def _run_monitor(self, mode: str) -> CheckResult:
+        self._control.raise_if_cancelled()
         store = SentVideoStore()
         result = CheckResult()
         pending_items: list[tuple[str, str, VideoItem]] = []
@@ -84,6 +90,7 @@ class MonitorService:
 
         try:
             bili = self._build_bili_client_safe(result)
+            self._control.raise_if_cancelled()
             youtube = self._build_youtube_client_safe(result)
             telegram = self._build_telegram_client()
             enabled_up_targets = [target for target in self._config.up_targets if target.enabled]
@@ -92,6 +99,7 @@ class MonitorService:
 
             if bili is not None:
                 for target in enabled_up_targets:
+                    self._control.raise_if_cancelled()
                     action_text = "检查" if mode == "check" else "补发"
                     log_action = (
                         f"操作：检查 UID {target.uid}"
@@ -125,6 +133,8 @@ class MonitorService:
                                     videos = bili.fetch_recent_videos(target.uid, self._config.fetch_count)
                         else:
                             videos = bili.fetch_recent_videos(target.uid, self._config.fetch_count)
+                    except TaskCancelled:
+                        raise
                     except BiliRiskControlError as exc:
                         result.failed_count += 1
                         self._error_log(f"结果：{action_text} UID {target.uid} 触发 B站 风控，已中断本次任务。{exc}")
@@ -142,6 +152,7 @@ class MonitorService:
                         self._sleep_before_next_up(current_index, total_targets)
                         continue
 
+                    self._control.raise_if_cancelled()
                     result.checked_count += 1
                     if mode == "check" and not scan_complete:
                         result.failed_count += 1
@@ -186,6 +197,7 @@ class MonitorService:
 
             if youtube is not None:
                 for target in self._config.youtube_targets:
+                    self._control.raise_if_cancelled()
                     action_text = "检查" if mode == "check" else "补发"
                     log_action = (
                         f"操作：检查 YouTube {target.channel_ref}"
@@ -195,6 +207,8 @@ class MonitorService:
                     self._log(log_action)
                     try:
                         channel_id, videos = youtube.fetch_recent_videos(target.channel_ref, self._config.fetch_count)
+                    except TaskCancelled:
+                        raise
                     except YouTubeClientError as exc:
                         result.failed_count += 1
                         self._error_log(f"结果：{action_text} YouTube {target.channel_ref} 失败，已跳过该目标。{exc}")
@@ -208,6 +222,7 @@ class MonitorService:
                         self._sleep_before_next_up(current_index, total_targets)
                         continue
 
+                    self._control.raise_if_cancelled()
                     result.checked_count += 1
                     if not videos:
                         self._log(f"结果：YouTube {target.channel_ref} 没有拿到视频数据。")
@@ -253,6 +268,7 @@ class MonitorService:
         items: list[PendingVideoItem],
         result: CheckResult,
     ) -> bool:
+        self._control.raise_if_cancelled()
         if not items:
             self._log("结果：本次没有需要发送的投稿。")
             return True
@@ -260,6 +276,8 @@ class MonitorService:
         message = build_batch_video_message(items=[video.video_url for _, _, video in items])
         try:
             telegram.send_message(message)
+        except TaskCancelled:
+            raise
         except (TelegramError, Exception) as exc:
             result.failed_count += len(items)
             self._save_pending_retry_items(items)
@@ -312,6 +330,12 @@ class MonitorService:
     def _build_bili_client_safe(self, result: CheckResult) -> BiliClient | None:
         try:
             return self._build_bili_client()
+        except TaskCancelled:
+            raise
+        except BiliRiskControlError:
+            if any(target.enabled for target in self._config.up_targets):
+                raise
+            return None
         except Exception as exc:
             enabled_up_count = sum(1 for target in self._config.up_targets if target.enabled)
             if enabled_up_count:
@@ -322,6 +346,8 @@ class MonitorService:
     def _build_youtube_client_safe(self, result: CheckResult) -> YouTubeClient | None:
         try:
             return self._build_youtube_client()
+        except TaskCancelled:
+            raise
         except Exception as exc:
             if self._config.youtube_targets:
                 result.failed_count += len(self._config.youtube_targets)
@@ -373,6 +399,7 @@ class MonitorService:
         return pending
 
     def _sleep_before_next_up(self, current_index: int, total: int) -> None:
+        self._control.raise_if_cancelled()
         if current_index >= total - 1:
             return
         self._sleep_request_interval()
@@ -383,7 +410,7 @@ class MonitorService:
             return
 
         self._log(f"结果：等待 {sleep_seconds} 秒后检查下一个 UP。")
-        time.sleep(sleep_seconds)
+        self._control.wait(sleep_seconds)
 
     def _random_request_delay(self) -> float:
         min_seconds = max(MIN_REQUEST_DELAY_SECONDS, self._config.request_interval_seconds_min)
@@ -396,16 +423,19 @@ class MonitorService:
         return BiliClient(
             cookie=self._config.bili_cookie,
             use_browser_cookie=self._config.use_browser_cookie,
+            control=self._control,
         )
 
     def _build_telegram_client(self) -> TelegramClient:
+        if self._telegram_client is not None:
+            return self._telegram_client
         return TelegramClient(
             bot_token=self._config.bot_token,
             chat_id=self._config.chat_id,
         )
 
     def _build_youtube_client(self) -> YouTubeClient:
-        return YouTubeClient()
+        return YouTubeClient(control=self._control)
 
     def _validate_for_check(self) -> None:
         if not self._config.bot_token:

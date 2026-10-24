@@ -19,6 +19,7 @@ backend-dist/
 app.log
 config.json
 history.db
+steam_history.db*
 
 # Editor / OS noise
 .idea/
