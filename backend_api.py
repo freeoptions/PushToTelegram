@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from bili_client import BrowserCookieReadError, export_browser_cookie_header
 from monitor_service import MonitorService
 from monitor_coordinator import MonitorCoordinator
-from settings import AppConfig, SteamTarget, UpTarget, YouTubeTarget, ensure_data_dir
+from settings import AppConfig, SteamTarget, UpTarget, YouTubeTarget, ensure_data_dir, parse_result_toast_seconds
 from store import SentVideoStore
 
 
@@ -79,6 +79,8 @@ def _config_from_payload(payload: dict[str, Any], existing: AppConfig | None = N
         request_interval_seconds_max=request_max,
         message_interval_seconds=max(0.0, float(payload.get("message_interval_seconds", 1.5) or 0.0)),
         export_dir=str(payload.get("export_dir", "")).strip(),
+        auto_exit_on_success=payload.get("auto_exit_on_success", previous.auto_exit_on_success) is True,
+        result_toast_seconds=parse_result_toast_seconds(payload.get("result_toast_seconds", previous.result_toast_seconds)),
     )
 
 

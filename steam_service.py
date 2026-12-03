@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
 from html import escape
 
 from monitor_service import CheckResult
-from steam_client import SteamPriceClient, SteamPriceError, SteamRateLimitError, normalize_game_ref
+from steam_client import SteamPriceClient, SteamRateLimitError, normalize_game_ref
 from steam_store import SteamPriceStore
 from task_control import TaskCancelled, TaskControl
 
@@ -15,14 +14,14 @@ def format_price(cents: int | None) -> str:
 
 def build_game_message(quote: dict, label: str = "") -> str:
     title = label or quote["name"]
-    checked = datetime.fromtimestamp(quote["checked_at"]).strftime("%Y-%m-%d %H:%M")
+    status = escape(quote["low_status"])
+    if status == "平史低":
+        status = f"<b>{status}</b>"
     return (
         f'<b>{escape(title[:250])}</b>\n'
         f'原价：{format_price(quote["regular"])}　现价：{format_price(quote["current"])}\n'
         f'优惠：{quote["discount"]}%　史低：{format_price(quote.get("lowest"))}\n'
-        f'状态：{escape(quote["low_status"])}（按小黑盒记录）\n'
-        f'查询时间：{checked}\n'
-        f'https://store.steampowered.com/app/{quote["appid"]}/'
+        f'状态：{status}'
     )
 
 
@@ -48,23 +47,25 @@ class SteamMonitorService:
                 ref = normalize_game_ref(target.game_ref)
                 self._log(f"Steam：检查 {target.label or ref}。")
                 try:
-                    appid = client.resolve_appid(ref, store.get_quote(ref))
+                    cached = store.get_quote(ref)
+                    appid = client.resolve_appid(ref, cached)
                     if appid in seen_appids:
                         self._log(f"Steam：AppID {appid} 已在本轮检查，跳过重复目标。")
                         continue
                     seen_appids.add(appid)
-                    quote = client.current_quote(appid)
+                    name_hint = (cached or {}).get("name") or target.name_hint or (ref if not ref.isdigit() else "")
+                    quote, history_error = client.fetch_quote(appid, name_hint)
                     rate_limited = False
-                    try:
-                        client.add_history(quote)
-                    except SteamRateLimitError as exc:
+                    if isinstance(history_error, SteamRateLimitError):
                         rate_limited = True
                         result.failed_count += 1
-                        self._error_log(f"Steam：{exc}")
-                    except SteamPriceError as exc:
-                        self._error_log(f"Steam：史低查询失败，保留 Steam 当前价。{exc}")
+                        self._error_log(f"Steam：{history_error}")
+                    elif history_error is not None:
+                        self._error_log(f"小黑盒：史低查询失败。{history_error} 已保留 Steam 现价。")
                     self._control.raise_if_cancelled()
                     store.save_quote(ref, quote)
+                    if quote.get("lowest") is None:
+                        result.unknown_price_count += 1
                     result.checked_count += 1
                     self._log(
                         f'Steam：{quote["name"]}，当前 {format_price(quote["current"])}，'
@@ -121,6 +122,7 @@ class SteamMonitorService:
                 raise
             except Exception as exc:
                 result.failed_count += len(batch)
+                result.send_failed_count += len(batch)
                 self._error_log(f"Steam：Telegram 发送失败，报价已保留，可点击重试发送，无需重新抓取。{exc}")
                 return
             # Once Telegram has accepted a message, record it even if cancellation arrived.

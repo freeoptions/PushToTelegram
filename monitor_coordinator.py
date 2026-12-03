@@ -103,13 +103,13 @@ class MonitorCoordinator:
                     result.checked_count += part.checked_count
                     result.sent_count += part.sent_count
                     result.failed_count += part.failed_count
+                    result.unknown_price_count += part.unknown_price_count
+                    result.send_failed_count += part.send_failed_count
+                    result.youtube_skipped_count += part.youtube_skipped_count
                 except TaskCancelled:
                     cancelled = True
                 except BiliRiskControlError as exc:
                     risk_error = exc
-                    result.failed_count += 1
-                    remaining = "；Steam 任务独立继续" if has_steam else ""
-                    self._error_log(f"B站：触发风控，已停止 B站 请求{remaining}。{exc}")
                 except Exception as exc:
                     result.failed_count += 1
                     self._error_log(f"{platform}：任务失败，其他平台继续执行。{exc}")

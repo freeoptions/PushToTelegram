@@ -25,6 +25,18 @@ class YouTubeClientError(RuntimeError):
     pass
 
 
+def normalize_youtube_channel_ref(value: str) -> str:
+    ref = value.strip()
+    if YouTubeClient._is_channel_id(ref) or re.fullmatch(r"@[^\s/@?#\\|]+", ref):
+        return ref
+
+    url = urlparse(ref)
+    if (url.scheme in ("https", "http") and url.hostname in ("youtube.com", "www.youtube.com", "m.youtube.com")
+            and not (url.username or url.password) and url.path.strip("/")):
+        return url._replace(fragment="").geturl()
+    raise ValueError("请输入 YouTube 频道链接、频道 ID 或 @账号。")
+
+
 class YouTubeClient:
     def __init__(self, timeout: int = 20, *, control: TaskControl | None = None) -> None:
         self._control = control or TaskControl()

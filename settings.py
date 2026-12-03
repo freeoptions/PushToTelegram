@@ -78,6 +78,17 @@ class SteamTarget:
         )
 
 
+DEFAULT_RESULT_TOAST_SECONDS = 8
+MAX_RESULT_TOAST_SECONDS = 300
+
+
+def parse_result_toast_seconds(value: object) -> int:
+    try:
+        return max(1, min(MAX_RESULT_TOAST_SECONDS, int(str(value))))
+    except ValueError:
+        return DEFAULT_RESULT_TOAST_SECONDS
+
+
 @dataclass(slots=True)
 class AppConfig:
     bot_token: str = ""
@@ -96,6 +107,9 @@ class AppConfig:
     steam_request_interval_seconds_max: float = 8.0
     message_interval_seconds: float = 1.5
     export_dir: str = ""
+    auto_exit_on_success: bool = False
+    result_toast_seconds: int = DEFAULT_RESULT_TOAST_SECONDS
+    auto_copy_on_select: bool = True
 
     @classmethod
     def load(cls) -> "AppConfig":
@@ -158,6 +172,9 @@ class AppConfig:
             steam_request_interval_seconds_max=steam_max,
             message_interval_seconds=max(0.0, float(payload.get("message_interval_seconds", 1.5) or 0.0)),
             export_dir=str(payload.get("export_dir", "")).strip(),
+            auto_exit_on_success=payload.get("auto_exit_on_success") is True,
+            result_toast_seconds=parse_result_toast_seconds(payload.get("result_toast_seconds")),
+            auto_copy_on_select=bool(payload.get("auto_copy_on_select", True)),
         )
 
     def save(self) -> None:

@@ -39,13 +39,13 @@ class SteamPriceStore:
     def close(self) -> None:
         self._conn.close()
 
-    def record_request(self) -> None:
+    def record_request(self, requested_at: float | None = None) -> None:
         # Called both before a request and in its finally block, including failures.
         with self._conn:
             self._conn.execute(
                 """INSERT INTO steam_state(key, value) VALUES ('last_request_at', ?)
                    ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)""",
-                (time.time(),),
+                (time.time() if requested_at is None else requested_at,),
             )
 
     def get_quote(self, game_ref: str) -> dict | None:

@@ -4,12 +4,19 @@ import random
 import re
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
+from queue import SimpleQueue
+from threading import Lock, get_ident
 from urllib.parse import unquote, urlparse
 
 import requests
 
-from task_control import TaskControl
+from browser_cookies import BrowserCookieReadError, read_browser_login_cookies
+from task_control import TaskCancelled, TaskControl
+
+
+HEYBOX_SEARCH_URL = "https://api.xiaoheihe.cn/game/search/"
 
 
 class SteamPriceError(RuntimeError):
@@ -101,30 +108,60 @@ class SteamPriceClient:
         self._config, self._store, self._control, self._log = config, store, control, log
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": "PushToTelegram/1.0 (personal price tracker)"})
-        self._last_finished: float | None = None
+        self._history_session = requests.Session()
+        self._history_session.headers.update(self._session.headers)
+        self._history_login_ready: bool | None = None
+        self._last_finished: dict[str, float] = {}
+        self._request_locks = {"steam": Lock(), "heybox": Lock()}
+        self._owner_thread = get_ident()
+        self._request_records = SimpleQueue()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="steam-history")
 
     def close(self) -> None:
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._flush_request_records()
         self._session.close()
+        self._history_session.close()
+
+    def _record_request(self) -> None:
+        # SQLite belongs to the service thread; workers only enqueue timestamps.
+        if get_ident() == self._owner_thread:
+            self._store.record_request()
+        else:
+            self._request_records.put(time.time())
+
+    def _flush_request_records(self) -> None:
+        while not self._request_records.empty():
+            self._store.record_request(self._request_records.get_nowait())
 
     def _get(self, url: str, params: dict, *, referer: str | None = None) -> dict:
+        platform = "heybox" if urlparse(url).hostname == "api.xiaoheihe.cn" else "steam"
+        with self._request_locks[platform]:
+            return self._get_serial(url, params, referer=referer, platform=platform)
+
+    def _get_serial(self, url: str, params: dict, *, referer: str | None, platform: str) -> dict:
+        source = "小黑盒" if platform == "heybox" else "Steam"
         self._control.raise_if_cancelled()
-        if self._last_finished is not None:
+        last_finished = self._last_finished.get(platform)
+        if last_finished is not None:
             minimum = max(0.0, self._config.steam_request_interval_seconds_min)
             maximum = max(minimum, self._config.steam_request_interval_seconds_max)
             interval = random.uniform(minimum, maximum)
-            remaining = max(0.0, interval - (time.monotonic() - self._last_finished))
+            remaining = max(0.0, interval - (time.monotonic() - last_finished))
             if remaining:
-                self._log(f"Steam：等待 {remaining:.1f} 秒后进行下一次请求。")
+                self._log(f"{source}：等待 {remaining:.1f} 秒后进行下一次请求。")
                 self._control.wait(remaining)
         self._control.raise_if_cancelled()
-        self._store.record_request()
+        self._record_request()
+        self._log(f"{source}：请求{'历史最低价' if platform == 'heybox' else '游戏信息'}。")
         try:
-            response = self._session.get(
+            session = self._history_session if platform == "heybox" else self._session
+            response = session.get(
                 url, params=params, timeout=(10, 20), allow_redirects=False,
                 headers={"Referer": referer} if referer else {},
             )
             if response.status_code in (403, 429):
-                raise SteamRateLimitError(f"价格服务返回 HTTP {response.status_code}，停止本轮游戏请求。")
+                raise SteamRateLimitError(f"{source}返回 HTTP {response.status_code}，停止本轮游戏请求。")
             response.raise_for_status()
             if response.is_redirect:
                 raise SteamPriceError("价格接口发生重定向，本次不继续请求。")
@@ -135,8 +172,47 @@ class SteamPriceClient:
         except (requests.RequestException, ValueError) as exc:
             raise SteamPriceError(f"价格查询失败：{type(exc).__name__}") from exc
         finally:
-            self._last_finished = time.monotonic()
-            self._store.record_request()
+            self._last_finished[platform] = time.monotonic()
+            self._record_request()
+
+    def fetch_quote(self, appid: str, name_hint: str = "") -> tuple[dict, SteamPriceError | None]:
+        """Overlap independent platforms when a searchable name is already known."""
+        future = self._executor.submit(self.history_games, appid, name_hint) if name_hint else None
+        try:
+            try:
+                quote = self.current_quote(appid)
+            except TaskCancelled:
+                raise
+            except Exception:
+                # A simultaneous history rate limit must still stop the round,
+                # even when Steam itself fails before we consume the history.
+                if future is not None:
+                    try:
+                        future.result()
+                    except (SteamRateLimitError, TaskCancelled):
+                        raise
+                    except Exception:
+                        pass
+                raise
+            self._control.raise_if_cancelled()
+            try:
+                games = future.result() if future else self.history_games(appid, quote["name"])
+                # A stale/link name may miss; retry using the fresh official title.
+                if not games and name_hint and name_hint != quote["name"]:
+                    games = self.history_games(appid, quote["name"])
+                return apply_history(quote, games), None
+            except SteamPriceError as exc:
+                return quote, exc
+        finally:
+            if future is not None:
+                # Never leave a request running while advancing to the next game.
+                future.cancel()
+                if not future.cancelled():
+                    try:
+                        future.result()
+                    except Exception:
+                        pass  # The foreground error/cancellation takes precedence.
+            self._flush_request_records()
 
     def resolve_appid(self, game_ref: str, cached: dict | None = None) -> str:
         if game_ref.isdigit():
@@ -178,21 +254,51 @@ class SteamPriceClient:
         }
 
     def add_history(self, quote: dict) -> dict:
-        queries = [quote["name"]]
+        return apply_history(quote, self.history_games(quote["appid"], quote["name"]))
+
+    def _load_history_session(self) -> bool:
+        try:
+            cookies = read_browser_login_cookies(
+                "xiaoheihe.cn", HEYBOX_SEARCH_URL, "user_pkey", control=self._control,
+            )
+        except BrowserCookieReadError as exc:
+            message = str(exc)
+        else:
+            if cookies is not None:
+                self._history_session.cookies.update(cookies)
+                return True
+            message = "未读到小黑盒登录会话，请先在浏览器登录。"
+
+        self._log(f"小黑盒：{message} 本轮只更新 Steam 现价。")
+        return False
+
+    def history_games(self, appid: str, name: str) -> list[dict]:
+        self._control.raise_if_cancelled()
+        if self._history_login_ready is None:
+            self._history_login_ready = self._load_history_session()
+        if not self._history_login_ready:
+            return []
+
+        queries = [name]
         # Steam may append an English alias, e.g. 大富翁10 (RichMan 10).
-        short_title = re.sub(r"\s*[(（][^()（）]*[)）]\s*", " ", quote["name"]).strip()
-        if short_title and short_title != quote["name"]:
+        short_title = re.sub(r"\s*[(（][^()（）]*[)）]\s*", " ", name).strip()
+        if short_title and short_title != name:
             queries.append(short_title)
         for query in queries:
             payload = self._get(
-                "https://api.xiaoheihe.cn/game/search/",
+                HEYBOX_SEARCH_URL,
                 {"os_type": "web", "version": "999.0.0", "q": query},
                 referer="https://www.xiaoheihe.cn/",
             )
-            if payload.get("status") != "ok":
-                raise SteamPriceError("小黑盒暂未返回有效价格数据。")
+            status = payload.get("status")
+            if status == "login":
+                self._history_login_ready = False
+                self._log("小黑盒：浏览器登录会话未通过校验，请重新登录。本轮只更新 Steam 现价。")
+                return []
+            if status != "ok":
+                raise SteamPriceError("接口未返回有效价格数据。")
             result = payload.get("result") or {}
-            apply_history(quote, result.get("games") or [])
-            if quote["lowest"] is not None:
-                break
-        return quote
+            games = result.get("games") or []
+            if apply_history({"appid": appid, "current": 0}, games)["lowest"] is not None:
+                return games
+        return []

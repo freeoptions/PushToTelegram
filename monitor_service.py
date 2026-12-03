@@ -5,13 +5,13 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from bili_client import BiliClient, BiliClientError, BiliRiskControlError, VideoItem
+from bili_client import BiliClient, BiliClientError, BiliLoginRequiredError, BiliRiskControlError, VideoItem
 from pending_retry_store import PendingTelegramRetryStore, PendingVideoItem
 from settings import AppConfig
 from store import SentVideo, SentVideoStore
 from task_control import TaskCancelled, TaskControl
 from telegram_client import TelegramClient, TelegramError, build_batch_video_message
-from youtube_client import YouTubeClient, YouTubeClientError
+from youtube_client import YouTubeClient
 
 
 LogFunc = Callable[[str], None]
@@ -23,6 +23,9 @@ class CheckResult:
     checked_count: int = 0
     sent_count: int = 0
     failed_count: int = 0
+    unknown_price_count: int = 0
+    send_failed_count: int = 0
+    youtube_skipped_count: int = 0
 
 
 class MonitorService:
@@ -87,13 +90,13 @@ class MonitorService:
         pending_items: list[tuple[str, str, VideoItem]] = []
         checkpoint_updates: list[tuple[str, str, int]] = []
         check_started_at = int(time.time())
+        enabled_up_targets = [target for target in self._config.up_targets if target.enabled]
 
         try:
-            bili = self._build_bili_client_safe(result)
+            bili = self._build_bili_client_safe(result) if enabled_up_targets else None
             self._control.raise_if_cancelled()
             youtube = self._build_youtube_client_safe(result)
             telegram = self._build_telegram_client()
-            enabled_up_targets = [target for target in self._config.up_targets if target.enabled]
             total_targets = len(enabled_up_targets) + len(self._config.youtube_targets)
             current_index = 0
 
@@ -133,12 +136,13 @@ class MonitorService:
                                     videos = bili.fetch_recent_videos(target.uid, self._config.fetch_count)
                         else:
                             videos = bili.fetch_recent_videos(target.uid, self._config.fetch_count)
-                    except TaskCancelled:
+                    except (TaskCancelled, BiliRiskControlError):
                         raise
-                    except BiliRiskControlError as exc:
-                        result.failed_count += 1
-                        self._error_log(f"结果：{action_text} UID {target.uid} 触发 B站 风控，已中断本次任务。{exc}")
-                        raise
+                    except BiliLoginRequiredError as exc:
+                        result.failed_count += len(enabled_up_targets) - current_index
+                        current_index = len(enabled_up_targets)
+                        self._error_log(f"B 站登录已失效，已停止本轮 B 站抓取。{exc}")
+                        break
                     except BiliClientError as exc:
                         result.failed_count += 1
                         self._error_log(f"结果：{action_text} UID {target.uid} 失败，已跳过该目标。{exc}")
@@ -198,7 +202,6 @@ class MonitorService:
             if youtube is not None:
                 for target in self._config.youtube_targets:
                     self._control.raise_if_cancelled()
-                    action_text = "检查" if mode == "check" else "补发"
                     log_action = (
                         f"操作：检查 YouTube {target.channel_ref}"
                         if mode == "check"
@@ -209,15 +212,9 @@ class MonitorService:
                         channel_id, videos = youtube.fetch_recent_videos(target.channel_ref, self._config.fetch_count)
                     except TaskCancelled:
                         raise
-                    except YouTubeClientError as exc:
-                        result.failed_count += 1
-                        self._error_log(f"结果：{action_text} YouTube {target.channel_ref} 失败，已跳过该目标。{exc}")
-                        current_index += 1
-                        self._sleep_before_next_up(current_index, total_targets)
-                        continue
                     except Exception as exc:
-                        result.failed_count += 1
-                        self._error_log(f"结果：{action_text} YouTube {target.channel_ref} 发生未预期错误，已跳过该目标。{exc}")
+                        result.youtube_skipped_count += 1
+                        self._log(f"YouTube：跳过 {target.label or target.channel_ref}。{exc}")
                         current_index += 1
                         self._sleep_before_next_up(current_index, total_targets)
                         continue
@@ -280,6 +277,7 @@ class MonitorService:
             raise
         except (TelegramError, Exception) as exc:
             result.failed_count += len(items)
+            result.send_failed_count += len(items)
             self._save_pending_retry_items(items)
             self._error_log(f"结果：发送失败，已跳过当前批次。已保留本批链接，可稍后点击重试发送。{exc}")
             return False
@@ -329,12 +327,16 @@ class MonitorService:
 
     def _build_bili_client_safe(self, result: CheckResult) -> BiliClient | None:
         try:
-            return self._build_bili_client()
+            client = self._build_bili_client()
         except TaskCancelled:
             raise
         except BiliRiskControlError:
             if any(target.enabled for target in self._config.up_targets):
                 raise
+            return None
+        except BiliLoginRequiredError as exc:
+            result.failed_count += sum(1 for target in self._config.up_targets if target.enabled)
+            self._error_log(f"B 站登录校验未通过，已跳过本轮 B 站抓取。{exc}")
             return None
         except Exception as exc:
             enabled_up_count = sum(1 for target in self._config.up_targets if target.enabled)
@@ -342,6 +344,8 @@ class MonitorService:
                 result.failed_count += enabled_up_count
                 self._error_log(f"结果：B站 客户端初始化失败，已跳过全部 B站 目标。{exc}")
             return None
+        self._log("B 站登录校验通过。")
+        return client
 
     def _build_youtube_client_safe(self, result: CheckResult) -> YouTubeClient | None:
         try:
@@ -350,8 +354,8 @@ class MonitorService:
             raise
         except Exception as exc:
             if self._config.youtube_targets:
-                result.failed_count += len(self._config.youtube_targets)
-                self._error_log(f"结果：YouTube 客户端初始化失败，已跳过全部 YouTube 目标。{exc}")
+                result.youtube_skipped_count += len(self._config.youtube_targets)
+                self._log(f"YouTube：客户端初始化失败，本轮已跳过全部频道。{exc}")
             return None
 
     def _pick_pending_videos(

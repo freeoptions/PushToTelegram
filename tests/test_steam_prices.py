@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from bili_client import BiliRiskControlError
+from browser_cookies import BrowserCookieReadError, read_browser_login_cookies
 from monitor_coordinator import MonitorCoordinator, QueuedTelegramClient
 from monitor_service import CheckResult
 from monitor_service import MonitorService
@@ -171,12 +172,24 @@ class SteamClientTests(unittest.TestCase):
         self.store = Mock()
         self.control = TaskControl()
         self.config = AppConfig(steam_request_interval_seconds_min=23, steam_request_interval_seconds_max=27)
+        self.browser_cookies = requests.cookies.RequestsCookieJar()
+        self.browser_cookies.set("user_pkey", "fixture-token", domain=".xiaoheihe.cn")
+        self.browser_cookies.set("heybox_id", "fixture-account", domain=".xiaoheihe.cn")
+        browser_read = patch("steam_client.read_browser_login_cookies", return_value=self.browser_cookies)
+        self.read_browser_cookies = browser_read.start()
+        self.addCleanup(browser_read.stop)
         self.client = SteamPriceClient(self.config, self.store, self.control, Mock())
         self.client._session.close()
         self.client._session = Mock()
         response = Mock(status_code=200, is_redirect=False)
         response.json.return_value = {}
         self.client._session.get.return_value = response
+        self.client._history_session.close()
+        self.client._history_session = Mock()
+        self.client._history_session.get.return_value = response
+
+    def tearDown(self):
+        self.client.close()
 
     def test_all_origins_use_user_configured_request_interval(self):
         with (
@@ -186,9 +199,15 @@ class SteamClientTests(unittest.TestCase):
         ):
             self.client._get("https://store.steampowered.com/api/appdetails", {})
             self.client._get("https://api.xiaoheihe.cn/game/search/", {})
-        random_delay.assert_called_once_with(23, 27)
-        wait.assert_called_once_with(25)
-        self.assertEqual(self.store.record_request.call_count, 4)
+            wait.assert_not_called()
+            self.client._get("https://store.steampowered.com/api/appdetails", {})
+            self.client._get("https://api.xiaoheihe.cn/game/search/", {})
+        self.assertEqual(random_delay.call_args_list, [unittest.mock.call(23, 27)] * 2)
+        self.assertEqual(wait.call_args_list, [unittest.mock.call(25)] * 2)
+        self.assertEqual(self.store.record_request.call_count, 8)
+        messages = [call.args[0] for call in self.client._log.call_args_list]
+        self.assertTrue(any(message.startswith("小黑盒：等待") for message in messages))
+        self.assertTrue(any(message.startswith("Steam：等待") for message in messages))
 
     def test_failure_records_request_without_retry(self):
         self.client._session.get.side_effect = requests.Timeout()
@@ -204,7 +223,7 @@ class SteamClientTests(unittest.TestCase):
         self.assertEqual(self.client._session.get.call_count, 1)
 
     def test_cancelled_wait_cannot_send_next_request(self):
-        self.client._last_finished = 0
+        self.client._last_finished["steam"] = 0
         def cancel(seconds):
             self.control.cancel()
             TaskControl.wait(self.control, seconds)
@@ -241,8 +260,153 @@ class SteamClientTests(unittest.TestCase):
         self.assertEqual(fetch.call_args_list[1].args[1]["q"], "赛博朋克2077")
         self.assertEqual(item["lowest"], 8940)
 
+    def test_history_uses_full_scoped_browser_session_and_reads_it_once(self):
+        with (
+            patch("steam_client.read_browser_login_cookies", wraps=read_browser_login_cookies) as read,
+            patch("browser_cookies.browser_cookie3.edge", return_value=self.browser_cookies),
+            patch.object(self.client, "_get", return_value={"status": "ok", "result": {"games": [game()]}}),
+        ):
+            self.browser_cookies.set("foreign_cookie", "ignored", domain=".other.example")
+            self.assertEqual(self.client.history_games("1091500", "赛博朋克2077"), [game()])
+            self.assertEqual(self.client.history_games("1091500", "Cyberpunk 2077"), [game()])
+
+        read.assert_called_once()
+        update = self.client._history_session.cookies.update
+        update.assert_called_once()
+        sent_cookies = update.call_args.args[0]
+        self.assertEqual(set(sent_cookies.keys()), {"user_pkey", "heybox_id"})
+        self.client._session.cookies.update.assert_not_called()
+
+    def test_unreadable_session_skips_history_once_and_keeps_steam_quotes(self):
+        self.read_browser_cookies.side_effect = BrowserCookieReadError("浏览器 Cookie 数据库当前被占用。")
+        with patch.object(self.client, "current_quote", side_effect=lambda _: quote()) as current:
+            for _ in range(2):
+                item, error = self.client.fetch_quote("1091500", "赛博朋克2077")
+                self.assertEqual((item["current"], item["lowest"]), (8940, None))
+                self.assertIsNone(error)
+        self.assertEqual(current.call_count, 2)
+        self.read_browser_cookies.assert_called_once()
+        self.client._history_session.get.assert_not_called()
+        self.client._log.assert_called_once()
+        self.assertIn("数据库当前被占用", self.client._log.call_args.args[0])
+
+    def test_session_rejected_by_heybox_stops_history_requests_for_round(self):
+        with (
+            patch.object(self.client, "current_quote", side_effect=lambda _: quote()),
+            patch.object(self.client, "_get", return_value={"status": "login", "msg": "请登录后使用该功能"}) as fetch,
+        ):
+            for _ in range(2):
+                item, error = self.client.fetch_quote("1091500", "旧名称 (英文名)")
+                self.assertEqual((item["current"], item["lowest"]), (8940, None))
+                self.assertIsNone(error)
+        self.read_browser_cookies.assert_called_once()
+        fetch.assert_called_once()
+        self.client._log.assert_called_once()
+        self.assertIn("请重新登录", self.client._log.call_args.args[0])
+
+    def test_platform_requests_overlap_and_sqlite_stays_on_owner_thread(self):
+        steam_started, history_started = threading.Event(), threading.Event()
+        def current(*args, **kwargs):
+            steam_started.set()
+            if not history_started.wait(2):
+                raise AssertionError("History did not overlap Steam")
+            response = Mock(status_code=200, is_redirect=False)
+            response.json.return_value = {"1091500": {"success": True, "data": {
+                "name": "赛博朋克2077", "price_overview": {
+                    "initial": 29800, "final": 8940, "currency": "CNY", "discount_percent": 70,
+                },
+            }}}
+            return response
+        def history(*args, **kwargs):
+            history_started.set()
+            if not steam_started.wait(2):
+                raise AssertionError("Steam did not overlap history")
+            response = Mock(status_code=200, is_redirect=False)
+            response.json.return_value = {"status": "ok", "result": {"games": [game()]}}
+            return response
+        self.client._session.get.side_effect = current
+        self.client._history_session.get.side_effect = history
+        with tempfile.TemporaryDirectory() as directory:
+            store = SteamPriceStore(Path(directory) / "steam.db")
+            self.client._store = store
+            try:
+                item, error = self.client.fetch_quote("1091500", "赛博朋克2077")
+                self.assertIsNone(error)
+                self.assertEqual((item["current"], item["lowest"], item["low_status"]), (8940, 8940, "平史低"))
+                self.assertGreater(SteamPriceStore.read_snapshot(store.path)[1], 0)
+            finally:
+                self.client.close()
+                store.close()
+
+    def test_first_query_without_name_uses_official_title(self):
+        with patch.object(self.client, "current_quote", return_value=quote()) as current, patch.object(
+            self.client, "history_games", return_value=[game()]
+        ) as history:
+            item, error = self.client.fetch_quote("1091500")
+        current.assert_called_once_with("1091500")
+        history.assert_called_once_with("1091500", "赛博朋克2077")
+        self.assertIsNone(error)
+        self.assertEqual(item["lowest"], 8940)
+
+    def test_stale_name_falls_back_to_fresh_title(self):
+        with patch.object(self.client, "current_quote", return_value=quote()), patch.object(
+            self.client, "history_games", side_effect=[[], [game()]]
+        ) as history:
+            item, error = self.client.fetch_quote("1091500", "旧名称")
+        self.assertEqual([call.args[1] for call in history.call_args_list], ["旧名称", "赛博朋克2077"])
+        self.assertIsNone(error)
+        self.assertEqual(item["lowest"], 8940)
+
+    def test_parallel_history_failure_preserves_current_price(self):
+        original = quote(lowest=None, status="史低未知")
+        with patch.object(self.client, "current_quote", return_value=original), patch.object(
+            self.client, "history_games", side_effect=SteamRateLimitError("429")
+        ):
+            item, error = self.client.fetch_quote("1091500", "赛博朋克2077")
+        self.assertEqual(item["current"], 8940)
+        self.assertIsNone(item["lowest"])
+        self.assertIsInstance(error, SteamRateLimitError)
+
+    def test_cancelling_foreground_also_stops_parallel_history_wait(self):
+        history_started = threading.Event()
+        def history(appid, name):
+            history_started.set()
+            self.control.wait(2)
+            raise AssertionError("Cancellation did not interrupt history")
+        def current(appid):
+            self.assertTrue(history_started.wait(2))
+            self.control.cancel()
+            return quote()
+        with patch.object(self.client, "current_quote", side_effect=current), patch.object(
+            self.client, "history_games", side_effect=history
+        ):
+            with self.assertRaises(TaskCancelled):
+                self.client.fetch_quote("1091500", "赛博朋克2077")
+        self.client._session.get.assert_not_called()
+        self.client._history_session.get.assert_not_called()
+
+    def test_parallel_rate_limit_is_not_hidden_by_steam_failure(self):
+        with patch.object(self.client, "current_quote", side_effect=SteamPriceError("timeout")), patch.object(
+            self.client, "history_games", side_effect=SteamRateLimitError("429")
+        ):
+            with self.assertRaises(SteamRateLimitError):
+                self.client.fetch_quote("1091500", "赛博朋克2077")
+
 
 class SteamServiceTests(unittest.TestCase):
+    def make_client(self):
+        client = Mock()
+        def fetch(appid, name_hint):
+            item = client.current_quote(appid)
+            self.control.raise_if_cancelled()
+            try:
+                client.add_history(item)
+                return item, None
+            except SteamPriceError as exc:
+                return item, exc
+        client.fetch_quote.side_effect = fetch
+        return client
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.path = Path(self.temp.name) / "steam.db"
@@ -259,7 +423,7 @@ class SteamServiceTests(unittest.TestCase):
         store = SteamPriceStore(self.path)
         store.record_request()
         store.close()
-        client = Mock()
+        client = self.make_client()
         client.resolve_appid.return_value = "1091500"
         client.current_quote.return_value = quote()
         with patch("steam_store.STEAM_DB_PATH", self.path), patch("steam_service.SteamPriceClient", return_value=client):
@@ -272,13 +436,14 @@ class SteamServiceTests(unittest.TestCase):
         self.sender.send_message.assert_called_once()
 
     def test_sent_failure_can_retry_without_fetch(self):
-        client = Mock()
+        client = self.make_client()
         client.resolve_appid.return_value = "1091500"
         client.current_quote.return_value = quote()
         self.sender.send_message.side_effect = RuntimeError("offline")
         with patch("steam_store.STEAM_DB_PATH", self.path), patch("steam_service.SteamPriceClient", return_value=client):
             first = self.service.check_updates()
         self.assertEqual(first.sent_count, 0)
+        self.assertEqual(first.send_failed_count, 1)
         self.sender.send_message.side_effect = None
         with patch("steam_store.STEAM_DB_PATH", self.path), patch("steam_service.SteamPriceClient") as fetch:
             retry = self.service.retry_pending_send()
@@ -287,7 +452,7 @@ class SteamServiceTests(unittest.TestCase):
 
     def test_rate_limit_preserves_current_quote_and_stops_other_games(self):
         self.config.steam_targets.append(SteamTarget("1162520"))
-        client = Mock()
+        client = self.make_client()
         client.resolve_appid.return_value = "1091500"
         client.current_quote.return_value = quote(lowest=None, status="史低未知")
         client.add_history.side_effect = SteamRateLimitError("429")
@@ -295,6 +460,7 @@ class SteamServiceTests(unittest.TestCase):
             result = self.service.check_updates()
         self.assertEqual(client.current_quote.call_count, 1)
         self.assertEqual(result.sent_count, 0)
+        self.assertEqual(result.unknown_price_count, 1)
         self.sender.send_message.assert_not_called()
         snapshots, _ = SteamPriceStore.read_snapshot(self.path)
         self.assertEqual(snapshots["1091500"]["current"], 8940)
@@ -302,7 +468,7 @@ class SteamServiceTests(unittest.TestCase):
     def test_only_historical_lows_are_sent_in_mixed_batch(self):
         appids = ["1091500", "1162520", "3014320", "921570"]
         self.config.steam_targets = [SteamTarget(appid) for appid in appids]
-        client = Mock()
+        client = self.make_client()
         client.resolve_appid.side_effect = lambda ref, _: ref
         quotes = [quote(), quote(7900, 8940, "新史低"),
                   quote(29800, 8940, "未达史低"), quote(29800, None, "史低未知")]
@@ -331,7 +497,7 @@ class SteamServiceTests(unittest.TestCase):
 
     def test_cancel_prevents_more_queries_and_sending(self):
         self.config.steam_targets.append(SteamTarget("1162520"))
-        client = Mock()
+        client = self.make_client()
         client.resolve_appid.return_value = "1091500"
         client.current_quote.side_effect = lambda _: (self.control.cancel(), quote())[1]
         with patch("steam_store.STEAM_DB_PATH", self.path), patch("steam_service.SteamPriceClient", return_value=client):
@@ -404,10 +570,11 @@ class CoordinatorTests(unittest.TestCase):
             patch("monitor_coordinator.SteamMonitorService") as games,
             patch("monitor_coordinator.QueuedTelegramClient"),
         ):
-            videos.return_value.check_updates.return_value = CheckResult(checked_count=1)
+            videos.return_value.check_updates.return_value = CheckResult(checked_count=1, youtube_skipped_count=1)
             games.return_value.check_updates.side_effect = game_check
             result = MonitorCoordinator(self.config(), before_video=before_video).check_updates()
         self.assertEqual(result.checked_count, 2)
+        self.assertEqual(result.youtube_skipped_count, 1)
 
     def test_bili_risk_does_not_cancel_games(self):
         with (
@@ -508,10 +675,13 @@ class ConfigCompatibilityTests(unittest.TestCase):
         existing = AppConfig(
             steam_targets=[SteamTarget("1091500")],
             steam_request_interval_seconds_min=23, steam_request_interval_seconds_max=27,
+            auto_exit_on_success=True, result_toast_seconds=24,
         )
         loaded = _config_from_payload({"up_targets": [{"uid": "123"}]}, existing)
         self.assertEqual(loaded.steam_targets[0].game_ref, "1091500")
         self.assertEqual(loaded.steam_request_interval_seconds_max, 27)
+        self.assertTrue(loaded.auto_exit_on_success)
+        self.assertEqual(loaded.result_toast_seconds, 24)
 
     def test_old_config_inherits_interval_without_changing_bili(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -525,6 +695,18 @@ class ConfigCompatibilityTests(unittest.TestCase):
             self.assertEqual((config.steam_request_interval_seconds_min, config.steam_request_interval_seconds_max), (17, 22))
             self.assertEqual(config.up_targets[0].uid, "123")
             self.assertEqual(config.steam_targets, [])
+            self.assertFalse(config.auto_exit_on_success)
+            self.assertEqual(config.result_toast_seconds, 8)
+
+    def test_result_preferences_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            with (patch("settings.CONFIG_PATH", config_path),
+                  patch("settings._migrate_legacy_data"), patch("settings.ensure_data_dir")):
+                AppConfig(auto_exit_on_success=True, result_toast_seconds=24).save()
+                loaded = AppConfig.load()
+            self.assertTrue(loaded.auto_exit_on_success)
+            self.assertEqual(loaded.result_toast_seconds, 24)
 
     def test_steam_only_configuration_can_start(self):
         from app import BiliPulseWindow

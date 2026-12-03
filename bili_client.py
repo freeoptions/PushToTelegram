@@ -5,11 +5,11 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
-from pathlib import Path
 
-import browser_cookie3
 import requests
-from shadowcopy.exceptions import RequiresAdminError
+from requests.cookies import get_cookie_header
+
+from browser_cookies import BrowserCookieReadError, read_browser_login_cookies
 from task_control import TaskControl
 
 
@@ -32,6 +32,7 @@ DEFAULT_HEADERS = {
 }
 
 MAX_SYNC_PAGES = 10
+BILI_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 
 
 class BiliClientError(RuntimeError):
@@ -42,7 +43,7 @@ class BiliRiskControlError(BiliClientError):
     pass
 
 
-class BrowserCookieReadError(RuntimeError):
+class BiliLoginRequiredError(BiliClientError):
     pass
 
 
@@ -64,6 +65,14 @@ class BiliClient:
     def __init__(self, cookie: str = "", use_browser_cookie: bool = True, timeout: int = 20, *, control: TaskControl | None = None) -> None:
         self._control = control or TaskControl()
         self._control.raise_if_cancelled()
+        if use_browser_cookie:
+            try:
+                cookie = export_browser_cookie_header(control=self._control)
+            except BrowserCookieReadError as exc:
+                raise BiliLoginRequiredError(str(exc)) from exc
+            if not cookie:
+                raise BiliLoginRequiredError("未从浏览器读取到 B 站登录 Cookie，请先在浏览器登录 B 站。")
+
         self._session = requests.Session()
         # B 站本身不需要代理，本机代理不稳定时会导致 SSL EOF 等连接中断。
         self._session.trust_env = False
@@ -73,12 +82,15 @@ class BiliClient:
         self._wbi_keys: tuple[str, str] | None = None
         self._wbi_key_at = 0.0
 
-        if use_browser_cookie:
-            self._load_browser_cookies()
-        if cookie.strip():
-            self._load_cookie_string(cookie.strip())
-
-        self._bootstrap_cookies()
+        try:
+            self._load_cookie_string(cookie)
+            self._bootstrap_cookies()
+            # The first signing request already needs this response. Verify login in
+            # the same session and cache the keys before starting any UP checks.
+            self._get_wbi_keys()
+        except Exception:
+            self._session.close()
+            raise
 
     def fetch_recent_videos(self, uid: str, count: int = 10) -> list[VideoItem]:
         uid = uid.strip()
@@ -185,6 +197,8 @@ class BiliClient:
             message = self._friendly_error(code, str(payload.get("message", "未知错误")))
             if code in (-352, -412):
                 raise BiliRiskControlError(message)
+            if code == -101:
+                raise BiliLoginRequiredError(message)
             raise BiliClientError(message)
 
         data = payload.get("data") or {}
@@ -301,50 +315,12 @@ class BiliClient:
         if value:
             self._session.cookies.set(name, value, domain=".bilibili.com")
 
-    def _load_browser_cookies(self) -> None:
-        for loader in (browser_cookie3.edge, browser_cookie3.chrome, browser_cookie3.brave):
-            self._control.raise_if_cancelled()
-            try:
-                cookie_jar = loader(domain_name="bilibili.com")
-            except Exception:
-                self._control.raise_if_cancelled()
-                continue
-            self._control.raise_if_cancelled()
-            if self._load_cookie_jar(cookie_jar):
-                break
-
-        for cookie_file, key_file in _iter_cent_browser_sources():
-            self._control.raise_if_cancelled()
-            try:
-                cookie_jar = browser_cookie3.chrome(
-                    cookie_file=str(cookie_file),
-                    key_file=str(key_file),
-                    domain_name="bilibili.com",
-                )
-            except Exception:
-                self._control.raise_if_cancelled()
-                continue
-            self._control.raise_if_cancelled()
-            if self._load_cookie_jar(cookie_jar):
-                break
-
-    def _load_cookie_jar(self, cookie_jar) -> bool:
-        matched = False
-        for cookie in cookie_jar:
-            if "bilibili.com" not in (cookie.domain or ""):
-                continue
-            self._session.cookies.set(
-                cookie.name,
-                cookie.value,
-                domain=cookie.domain or ".bilibili.com",
-                path=cookie.path or "/",
-            )
-            matched = True
-        return matched
-
     def _load_cookie_string(self, cookie_header: str) -> None:
         cookie = SimpleCookie()
-        cookie.load(cookie_header)
+        cookie.load(cookie_header.strip())
+        login_cookie = cookie.get("SESSDATA")
+        if login_cookie is None or not login_cookie.value.strip():
+            raise BiliLoginRequiredError("Cookie 缺少有效的 B 站登录凭据，请重新读取或填写登录 Cookie。")
         for name, morsel in cookie.items():
             self._session.cookies.set(
                 name,
@@ -358,16 +334,21 @@ class BiliClient:
             return self._wbi_keys
 
         response = self._get(
-            "https://api.bilibili.com/x/web-interface/nav",
+            BILI_NAV_URL,
             timeout=self._timeout,
         )
         response.raise_for_status()
         payload = response.json()
         code = int(payload.get("code", -1))
-        if code not in (0, -101):
-            raise BiliClientError(f"获取 WBI key 失败：{payload.get('message', '未知错误')}")
+        if code in (-352, -412):
+            raise BiliRiskControlError(self._friendly_error(code, str(payload.get("message", "未知错误"))))
+        data = payload.get("data")
+        if code == -101 or (code == 0 and (not isinstance(data, dict) or data.get("isLogin") is not True)):
+            raise BiliLoginRequiredError("B 站未确认登录，请在浏览器重新登录后再抓取。")
+        if code != 0:
+            raise BiliClientError("B 站登录校验失败，请稍后再试。")
 
-        wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
+        wbi_img = data.get("wbi_img") or {}
         img_url = str(wbi_img.get("img_url", "")).strip()
         sub_url = str(wbi_img.get("sub_url", "")).strip()
         if not img_url or not sub_url:
@@ -394,75 +375,8 @@ class BiliClient:
 
 
 def export_browser_cookie_header(*, control: TaskControl | None = None) -> str:
-    control = control or TaskControl()
-    for loader in (browser_cookie3.edge, browser_cookie3.chrome, browser_cookie3.brave):
-        control.raise_if_cancelled()
-        try:
-            cookie_jar = loader(domain_name="bilibili.com")
-        except Exception:
-            control.raise_if_cancelled()
-            continue
-        control.raise_if_cancelled()
-        header = _cookie_jar_to_header(cookie_jar)
-        if header:
-            return header
-
-    cent_errors: list[str] = []
-    for cookie_file, key_file in _iter_cent_browser_sources():
-        control.raise_if_cancelled()
-        try:
-            cookie_jar = browser_cookie3.chrome(
-                cookie_file=str(cookie_file),
-                key_file=str(key_file),
-                domain_name="bilibili.com",
-            )
-        except RequiresAdminError:
-            control.raise_if_cancelled()
-            cent_errors.append(f"百分浏览器的 Cookie 数据库当前被占用：{cookie_file.parent.parent.name}")
-            continue
-        except Exception as exc:
-            control.raise_if_cancelled()
-            cent_errors.append(f"百分浏览器读取失败：{exc}")
-            continue
-
-        control.raise_if_cancelled()
-        header = _cookie_jar_to_header(cookie_jar)
-        if header:
-            return header
-
-    if cent_errors:
-        raise BrowserCookieReadError(
-            "；".join(cent_errors)
-            + "。如果你希望浏览器开着时也能读取，请用管理员权限运行本程序；"
-            + "否则请先完全关闭百分浏览器后，再点击一次“读取浏览器 Cookie”。"
-        )
-    return ""
-
-
-def _cookie_jar_to_header(cookie_jar) -> str:
-    pairs: list[str] = []
-    seen: set[str] = set()
-    for cookie in cookie_jar:
-        if "bilibili.com" not in (cookie.domain or ""):
-            continue
-        if cookie.name in seen:
-            continue
-        seen.add(cookie.name)
-        pairs.append(f"{cookie.name}={cookie.value}")
-    return "; ".join(pairs)
-
-
-def _iter_cent_browser_sources() -> list[tuple[Path, Path]]:
-    user_data_dir = Path.home() / "AppData" / "Local" / "CentBrowser" / "User Data"
-    local_state = user_data_dir / "Local State"
-    if not local_state.exists():
-        return []
-
-    sources: list[tuple[Path, Path]] = []
-    profile_dirs = [user_data_dir / "Default"]
-    profile_dirs.extend(sorted(user_data_dir.glob("Profile *")))
-    for profile_dir in profile_dirs:
-        cookie_file = profile_dir / "Network" / "Cookies"
-        if cookie_file.exists():
-            sources.append((cookie_file, local_state))
-    return sources
+    jar = read_browser_login_cookies("bilibili.com", BILI_NAV_URL, "SESSDATA", control=control)
+    if jar is None:
+        return ""
+    request = requests.Request("GET", BILI_NAV_URL).prepare()
+    return get_cookie_header(jar, request) or ""

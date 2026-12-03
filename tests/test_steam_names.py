@@ -56,7 +56,7 @@ class SteamNameTests(unittest.TestCase):
             config = AppConfig(steam_targets=[target])
             sender, price_client = Mock(), Mock()
             price_client.resolve_appid.return_value = "588650"
-            price_client.current_quote.return_value = quote
+            price_client.fetch_quote.return_value = (quote, None)
             sender.send_message.side_effect = RuntimeError("offline")
             service = SteamMonitorService(config, sender, Mock(), Mock(), TaskControl())
             with patch("steam_store.STEAM_DB_PATH", db_path):

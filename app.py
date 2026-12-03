@@ -10,6 +10,13 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
+import windows_startup
+
+if __name__ == "__main__":
+    _login_launch = windows_startup.wait_for_login_start(sys.argv[1:])
+    if _login_launch[1] is None:
+        raise SystemExit(0)
+
 from PySide6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, QCoreApplication, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QAction,
@@ -22,6 +29,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QResizeEvent,
+    QScreen,
     QTextCharFormat,
     QTextCursor,
 )
@@ -57,19 +65,30 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from bili_client import BiliRiskControlError
+from monitor_service import CheckResult
 from pending_retry_store import PendingTelegramRetryStore
-from settings import APP_DIR, APP_ICON_PATH, AppConfig, BRAND_LOGO_PATH, CHECK_MARK_PATH, LOG_PATH, SteamTarget, UpTarget, ensure_data_dir
+from selection_auto_copy import SelectionAutoCopy
+from settings import APP_DIR, APP_ICON_PATH, AppConfig, BRAND_LOGO_PATH, CHECK_MARK_PATH, LOG_PATH, MAX_RESULT_TOAST_SECONDS, SteamTarget, UpTarget, YouTubeTarget, ensure_data_dir
 from steam_client import normalize_game_ref
 from steam_service import format_price
 from steam_store import SteamPriceStore
 from store import SentVideoStore
 from task_control import TaskCancelled, TaskControl
+from youtube_client import normalize_youtube_channel_ref
 
 
 APP_NAME = "PushToTelegram"
 APP_WINDOW_TITLE = APP_NAME
 TRAY_TOOLTIP = f"{APP_NAME} - 投稿与 Steam 降价提醒"
 APP_USER_MODEL_ID = "PushToTelegram.Desktop"
+FETCH_LABELS = {"check": "全部", "check_bili": "B站", "check_steam": "Steam", "recent": "最近投稿"}
+FETCH_RESULT_STYLES = {
+    "success": ("本轮抓取成功", "✓", "#067647", "#eaf8ef"),
+    "incomplete": ("本轮抓取未完全成功", "!", "#854d0e", "#fff5df"),
+    "failure": ("本轮抓取失败", "×", "#b42318", "#fff0ed"),
+    "cancelled": ("本轮抓取已中止", "–", "#475569", "#eef2f7"),
+}
 
 
 @lru_cache(maxsize=2048)
@@ -113,7 +132,7 @@ class WorkerThread(QThread):
     error_message = Signal(str)
     task_done = Signal(str)
     task_error = Signal(str)
-    cookie_refreshed = Signal(str)
+    fetch_done = Signal(str, str)
 
     def __init__(self, config: AppConfig, action: str) -> None:
         super().__init__()
@@ -128,7 +147,6 @@ class WorkerThread(QThread):
         try:
             from monitor_service import MonitorService
             from monitor_coordinator import MonitorCoordinator
-            from bili_client import BiliRiskControlError
 
             def emit_log(message: str) -> None:
                 self.log_message.emit(message)
@@ -138,30 +156,22 @@ class WorkerThread(QThread):
 
             self._control.raise_if_cancelled()
             service = MonitorService(self._config, log=emit_log, error_log=emit_error, control=self._control)
-            coordinator = MonitorCoordinator(
-                self._config, log=emit_log, error_log=emit_error, control=self._control,
-                before_video=self._refresh_cookie_before_check,
-            )
+            coordinator = MonitorCoordinator(self._config, log=emit_log, error_log=emit_error, control=self._control)
             if self._action == "test":
                 success = service.send_test_message()
                 if success:
                     self.task_done.emit("Telegram 测试成功。")
                 else:
                     self.task_done.emit("Telegram 测试已结束，本次失败已跳过。")
-            elif self._action in ("check", "check_bili", "check_steam"):
-                if self._action == "check":
+            elif self._action in FETCH_LABELS:
+                if self._action == "recent":
+                    result = service.send_recent_videos()
+                elif self._action == "check":
                     result = coordinator.check_updates()
                 else:
                     result = coordinator.check_updates(scope=self._action.removeprefix("check_"))
-                platform = {"check": "全部", "check_bili": "B站", "check_steam": "Steam"}[self._action]
-                self.task_done.emit(
-                    f"{platform}检查完成：成功检查 {result.checked_count} 个目标，失败 {result.failed_count} 个，发送 {result.sent_count} 条链接。"
-                )
-            elif self._action == "recent":
-                result = service.send_recent_videos()
-                self.task_done.emit(
-                    f"发送完成：成功检查 {result.checked_count} 个目标，失败 {result.failed_count} 个，发送 {result.sent_count} 条链接。"
-                )
+                self._control.raise_if_cancelled()
+                self._report_fetch_result(result)
             elif self._action == "retry":
                 result = coordinator.retry_pending_send()
                 self.task_done.emit(
@@ -170,28 +180,41 @@ class WorkerThread(QThread):
             else:
                 raise RuntimeError(f"未知任务类型：{self._action}")
         except TaskCancelled:
-            self.task_done.emit("当前抓取已中止。")
+            if self._action in FETCH_LABELS:
+                self.fetch_done.emit("cancelled", "已停止后续请求，已完成的发送记录会保留。")
+            else:
+                self.task_done.emit("当前任务已中止。")
         except BiliRiskControlError as exc:
-            self.task_error.emit(f"__BILI_RISK__{exc}")
+            has_independent_steam = self._action == "check" and any(t.enabled for t in self._config.steam_targets)
+            status = "incomplete" if has_independent_steam else "failure"
+            self.fetch_done.emit(status, f"本轮已停止 B站抓取。{exc}")
         except Exception as exc:
-            self.task_error.emit(str(exc))
+            if self._action in FETCH_LABELS:
+                self.fetch_done.emit("failure", str(exc))
+            else:
+                self.task_error.emit(str(exc))
 
-    def _refresh_cookie_before_check(self) -> None:
-        from bili_client import export_browser_cookie_header
+    def _report_fetch_result(self, result: CheckResult) -> None:
+        status = "success"
+        if result.failed_count:
+            status = "incomplete" if result.checked_count or result.sent_count else "failure"
 
-        try:
-            cookie_header = export_browser_cookie_header(control=self._control)
-        except TaskCancelled:
-            raise
-        except Exception as exc:
-            self.log_message.emit(f"检查前自动读取浏览器 Cookie 失败：{exc}，将继续使用当前 Cookie。")
-            return
-        self._control.raise_if_cancelled()
-        if cookie_header:
-            self._config.bili_cookie = cookie_header
-            self.cookie_refreshed.emit(cookie_header)
+        details = [f"{FETCH_LABELS[self._action]}检查 {result.checked_count} 个目标"]
+        if result.sent_count or status != "success":
+            details.append(f"Telegram 已发送 {result.sent_count} 条")
+        elif result.youtube_skipped_count:
+            details.append("本轮未发送通知")
         else:
-            self.log_message.emit("检查前没有从浏览器读取到 B 站 Cookie，将继续使用当前 Cookie。")
+            details.append("没有需要发送的通知")
+        if result.send_failed_count:
+            details.append(f"Telegram 发送失败 {result.send_failed_count} 条")
+        if other_failures := result.failed_count - result.send_failed_count:
+            details.append(f"{other_failures} 项处理失败")
+        if result.youtube_skipped_count:
+            details.append(f"YouTube 跳过 {result.youtube_skipped_count} 个频道")
+        if result.unknown_price_count:
+            details.append(f"{result.unknown_price_count} 款游戏史低未知")
+        self.fetch_done.emit(status, "，".join(details) + "。")
 
 
 class PlainTextEdit(QTextEdit):
@@ -216,15 +239,104 @@ class LogListWidget(QListWidget):
         *,
         color: str | None = None,
         background: str | None = None,
+        marker: str = "",
     ) -> None:
         time_text = datetime.now().strftime("%H:%M")
-        item = QListWidgetItem(f"  {message}    {time_text}")
+        prefix = f"{marker}  " if marker else ""
+        item = QListWidgetItem(f"  {prefix}{message}    {time_text}")
         item.setForeground(QColor(color or "#475569"))
+        if marker:
+            font = self.font()
+            font.setBold(True)
+            item.setFont(font)
         if background:
             item.setBackground(QColor(background))
         item.setToolTip(message)
         self.addItem(item)
         self.scrollToBottom()
+
+
+class FetchResultToast(QWidget):
+    def __init__(self) -> None:
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        self._remaining_ms = 0
+
+        frame = QFrame()
+        frame.setObjectName("fetchToastCard")
+        frame.setStyleSheet("""
+            QFrame#fetchToastCard { background: #ffffff; border: 1px solid #d7e2ef; border-radius: 14px; }
+            QLabel#fetchToastTitle { color: #172846; font-weight: 700; }
+            QLabel#fetchToastDetail { color: #465a73; }
+            QPushButton { background: transparent; color: #536781; border: none; border-radius: 6px; font-size: 14pt; }
+            QPushButton:hover { background: #edf3fb; }
+        """)
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(14, 14, 12, 14)
+        layout.setSpacing(11)
+        self._marker = QLabel()
+        self._marker.setFixedSize(30, 30)
+        self._marker.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._marker, 0, Qt.AlignmentFlag.AlignTop)
+
+        text = QVBoxLayout()
+        text.setSpacing(4)
+        self._title = QLabel()
+        self._title.setObjectName("fetchToastTitle")
+        self._detail = QLabel()
+        self._detail.setObjectName("fetchToastDetail")
+        self._detail.setWordWrap(True)
+        self._detail.setTextFormat(Qt.TextFormat.PlainText)
+        self._detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        text.addWidget(self._title)
+        text.addWidget(self._detail)
+        layout.addLayout(text, 1)
+        close = QPushButton("×")
+        close.setFixedSize(24, 24)
+        close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        close.setAccessibleName("关闭抓取结果提示")
+        close.clicked.connect(self._dismiss)
+        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignTop)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(frame)
+
+    def present(self, status: str, detail: str, screen: QScreen, seconds: int) -> None:
+        title, marker, color, background = FETCH_RESULT_STYLES[status]
+        self._title.setText(title)
+        self._detail.setText(detail if len(detail) <= 180 else detail[:179] + "…")
+        self._marker.setText(marker)
+        self._marker.setStyleSheet(f"color: {color}; background: {background}; border-radius: 15px; font-weight: 700;")
+        area = screen.availableGeometry()
+        self.setFixedWidth(min(420, area.width() - 32))
+        self.adjustSize()
+        self.move(area.left() + 16, area.bottom() - self.height() - 15)
+        self._remaining_ms = 0
+        self._timer.start(seconds * 1000)
+        self.show()
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        if self._timer.isActive():
+            self._remaining_ms = max(1, self._timer.remainingTime())
+            self._timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        if self._remaining_ms:
+            self._timer.start(self._remaining_ms)
+            self._remaining_ms = 0
+        super().leaveEvent(event)
+
+    def _dismiss(self) -> None:
+        self._timer.stop()
+        self._remaining_ms = 0
+        self.hide()
 
 
 class NavIcon(QWidget):
@@ -364,25 +476,24 @@ class BiliPulseWindow(QMainWindow):
         super().__init__()
         ensure_data_dir()
 
-        self._mutex_handle = None
         self._tray_notice_logged = False
         self.tray_icon: QSystemTrayIcon | None = None
         self.tray_menu: QMenu | None = None
         self.tray_icon_resource: QIcon | None = None
         self._busy = False
         self._worker: WorkerThread | None = None
+        self._fetch_completion: tuple[str, str] | None = None
+        self._fetch_toast: FetchResultToast | None = None
         self._autosave_ready = False
         self._syncing_up_table = False
         self._known_up_names = self._load_known_up_names()
         self._latest_check_times = self._load_latest_check_times()
 
-        if not self._acquire_single_instance():
-            self._activate_existing_instance()
-            self._already_running = True
-            return
-        self._already_running = False
-
         self.config = AppConfig.load()
+        app = QApplication.instance()
+        self._selection_auto_copy = SelectionAutoCopy(app, enabled=self.config.auto_copy_on_select)
+        app.installEventFilter(self._selection_auto_copy)
+        self._youtube_targets = list(self.config.youtube_targets)
         self._steam_targets = list(self.config.steam_targets)
         self.logger = self._setup_logger()
         self.icon_path, self.brand_logo_path, self.check_icon_path = self._ensure_assets()
@@ -514,7 +625,7 @@ class BiliPulseWindow(QMainWindow):
 
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("searchEdit")
-        self.search_edit.setPlaceholderText("搜索 UP、游戏、ID 或拼音")
+        self.search_edit.setPlaceholderText("搜索 UP、游戏、频道、ID 或拼音")
         self.search_edit.setFixedWidth(290)
         self.search_edit.textChanged.connect(self._apply_search_filter)
 
@@ -779,13 +890,13 @@ class BiliPulseWindow(QMainWindow):
         panel_layout.setContentsMargins(18, 18, 18, 18)
         panel_layout.setSpacing(12)
 
-        browser_checkbox = QCheckBox("优先自动读取浏览器 B 站 Cookie")
+        browser_checkbox = QCheckBox("抓取时自动读取浏览器登录 Cookie")
         browser_checkbox.setObjectName("softCheck")
         browser_checkbox.setChecked(self.browser_cookie_checkbox.isChecked())
         panel_layout.addWidget(browser_checkbox)
 
         cookie_input = PlainTextEdit()
-        cookie_input.setPlaceholderText("平时可以留空，遇到风控或需要手动校验时再填。")
+        cookie_input.setPlaceholderText("关闭自动读取后，在这里填写 B 站登录 Cookie。")
         cookie_input.setPlainText(self.cookie_text.toPlainText())
         cookie_input.setMinimumHeight(220)
 
@@ -991,6 +1102,7 @@ class BiliPulseWindow(QMainWindow):
         steam_page = QWidget()
         self.source_tabs.addTab(bili_page, "B站")
         self.source_tabs.addTab(steam_page, "Steam")
+        self.source_tabs.addTab(self._build_youtube_page(), "YouTube")
         self.add_up_button = self._button("添加", "accent", self._add_source_target, compact=True)
         self.add_up_button.setMinimumWidth(72)
         title = QLabel("监控目标")
@@ -1030,6 +1142,7 @@ class BiliPulseWindow(QMainWindow):
         self.steam_info_label = QLabel("Steam：每次请求按设置间隔执行")
         self.steam_info_label.setObjectName("steamInfo")
         self.steam_info_label.setWordWrap(True)
+        self.steam_info_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         steam_layout.addWidget(self.steam_info_label)
         self.steam_table = QTableWidget(0, 8)
         self.steam_table.setObjectName("upTable")
@@ -1053,6 +1166,60 @@ class BiliPulseWindow(QMainWindow):
         self.up_text.textChanged.connect(self._populate_up_table_from_text)
         return card
 
+    def _build_youtube_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.youtube_editor = QFrame()
+        self.youtube_editor.setObjectName("configDialogPanel")
+        form = QGridLayout(self.youtube_editor)
+        form.setContentsMargins(16, 12, 16, 12)
+        form.setHorizontalSpacing(12)
+        self.youtube_ref_edit = QLineEdit()
+        self.youtube_ref_edit.setPlaceholderText("频道链接、频道 ID 或 @账号")
+        self.youtube_label_edit = QLineEdit()
+        self.youtube_label_edit.setPlaceholderText("可留空")
+        self._add_form_field(form, 0, 0, "频道", self.youtube_ref_edit)
+        self._add_form_field(form, 0, 1, "显示名称", self.youtube_label_edit)
+        form.setColumnStretch(0, 3)
+        form.setColumnStretch(1, 2)
+        actions = QHBoxLayout()
+        self.youtube_editor_hint = QLabel()
+        self.youtube_editor_hint.setStyleSheet("color: #b42318;")
+        self.youtube_editor_hint.setWordWrap(True)
+        actions.addWidget(self.youtube_editor_hint, 1)
+        self.youtube_remove_button = self._button("移除", "danger", self._remove_youtube_target, compact=True)
+        actions.addWidget(self.youtube_remove_button)
+        actions.addWidget(self._button("取消", "soft", self._close_youtube_editor, compact=True))
+        actions.addWidget(self._button("保存", "primary", self._save_youtube_target, compact=True))
+        form.addLayout(actions, 1, 0, 1, 2)
+        self.youtube_editor.hide()
+        layout.addWidget(self.youtube_editor)
+
+        self.youtube_empty_label = QLabel()
+        self.youtube_empty_label.setObjectName("cardDesc")
+        self.youtube_empty_label.setContentsMargins(18, 12, 18, 12)
+        layout.addWidget(self.youtube_empty_label)
+        self.youtube_table = QTableWidget(0, 3)
+        self.youtube_table.setObjectName("upTable")
+        self.youtube_table.setHorizontalHeaderLabels(["名称", "频道链接或 ID", "操作"])
+        self.youtube_table.verticalHeader().setVisible(False)
+        self.youtube_table.setShowGrid(False)
+        self.youtube_table.setWordWrap(False)
+        self.youtube_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.youtube_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.youtube_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.youtube_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.youtube_table.setColumnWidth(0, 178)
+        self.youtube_table.setColumnWidth(2, 78)
+        layout.addWidget(self.youtube_table, 1)
+        return page
+
     def _build_cookie_card(self) -> QWidget:
         card = self._surface_card()
         card.setObjectName("railCard")
@@ -1073,14 +1240,14 @@ class BiliPulseWindow(QMainWindow):
         cookie_option_row = QHBoxLayout()
         cookie_option_row.setContentsMargins(0, 0, 0, 0)
         cookie_option_row.setSpacing(10)
-        self.browser_cookie_checkbox = QCheckBox("优先自动读取浏览器 B 站 Cookie")
+        self.browser_cookie_checkbox = QCheckBox("抓取时自动读取浏览器登录 Cookie")
         self.browser_cookie_checkbox.setObjectName("softCheck")
         self.browser_cookie_checkbox.stateChanged.connect(lambda _: self._schedule_config_autosave())
         cookie_option_row.addWidget(self.browser_cookie_checkbox)
         cookie_option_row.addStretch(1)
         layout.addLayout(cookie_option_row)
 
-        self.cookie_text = self._text_edit("平时可以留空，遇到风控或需要手动校验时再填。")
+        self.cookie_text = self._text_edit("关闭自动读取后，在这里填写 B 站登录 Cookie。")
         self.cookie_text.setMinimumHeight(170)
         layout.addWidget(self.cookie_text, 1)
         return card
@@ -1164,8 +1331,66 @@ class BiliPulseWindow(QMainWindow):
         steam_note.setWordWrap(True)
         grid.addWidget(steam_note, 1, 2, 1, 3)
 
+        if sys.platform == "win32":
+            self._add_startup_settings(grid)
+        result_row = 3 if sys.platform == "win32" else 2
+        self.auto_exit_checkbox = QCheckBox("完全成功后自动退出")
+        self.auto_exit_checkbox.setObjectName("softCheck")
+        self.auto_exit_checkbox.setToolTip("适用于启动、定时和手动抓取。抓取和发送均成功后退出软件。")
+        self.auto_exit_checkbox.toggled.connect(lambda _: self._schedule_config_autosave())
+        grid.addWidget(self.auto_exit_checkbox, result_row, 0, 1, 2)
+
+        self.result_toast_seconds_spin = QSpinBox()
+        self.result_toast_seconds_spin.setObjectName("stepperInput")
+        self.result_toast_seconds_spin.setRange(1, MAX_RESULT_TOAST_SECONDS)
+        self.result_toast_seconds_spin.setSuffix(" 秒")
+        self.result_toast_seconds_spin.setAccessibleName("结果轻提示停留时间")
+        self.result_toast_seconds_spin.setKeyboardTracking(False)
+        self.result_toast_seconds_spin.valueChanged.connect(lambda _: self._schedule_config_autosave())
+        self._add_form_field(grid, result_row, 2, "结果轻提示停留时间", self.result_toast_seconds_spin, span=2)
+
+        self.auto_copy_checkbox = QCheckBox("选中文本自动复制")
+        self.auto_copy_checkbox.setObjectName("softCheck")
+        self.auto_copy_checkbox.toggled.connect(self._set_auto_copy_on_select)
+        grid.addWidget(self.auto_copy_checkbox, result_row, 4)
+
         self.check_button = self.top_check_button
         return card
+
+    def _add_startup_settings(self, grid: QGridLayout) -> None:
+        enabled = QCheckBox("开机自启")
+        silent = QCheckBox("开机静默启动（仅托盘）")
+        delay = QSpinBox()
+        delay.setRange(0, windows_startup.MAX_DELAY)
+        delay.setSuffix(" 秒")
+        delay.setAccessibleName("启动延迟")
+        delay.setToolTip("0 秒为立即启动")
+        status = QLabel()
+        status.setObjectName("cardDesc")
+
+        def save() -> None:
+            try:
+                windows_startup.save_settings(enabled.isChecked(), delay.value(), silent.isChecked())
+                status.setText("启动设置已保存")
+            except (OSError, ValueError) as error:
+                status.setText(f"保存启动设置失败：{error}")
+
+        save_button = self._button("保存启动设置", "soft", save)
+        try:
+            opted_in, seconds, quiet = windows_startup.read_settings()
+            enabled.setChecked(opted_in)
+            silent.setChecked(quiet)
+            delay.setValue(seconds)
+        except (OSError, ValueError) as error:
+            status.setText(f"读取启动设置失败：{error}")
+            for widget in (enabled, silent, delay, save_button):
+                widget.setEnabled(False)
+
+        grid.addWidget(enabled, 2, 0)
+        self._add_form_field(grid, 2, 1, "启动延迟", delay)
+        grid.addWidget(silent, 2, 2)
+        grid.addWidget(save_button, 2, 3)
+        grid.addWidget(status, 2, 4)
 
     def _build_log_card(self) -> QWidget:
         card = self._surface_card()
@@ -1187,9 +1412,23 @@ class BiliPulseWindow(QMainWindow):
 
         self.log_text = LogListWidget()
         self.log_text.setObjectName("logList")
-        self.log_text.setMinimumHeight(380)
         self.log_text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self.log_text, 1)
+
+        detail = PlainTextEdit()
+        detail.setReadOnly(True)
+        detail.setAccessibleName("当前日志详情")
+        detail.setFixedHeight(68)
+        detail.hide()
+        layout.addWidget(detail)
+
+        def show_detail() -> None:
+            selected = self.log_text.selectedItems()
+            detail.setPlainText(selected[0].text().strip() if selected else "")
+            detail.setVisible(bool(selected))
+
+        self.log_text.setMinimumHeight(380 - detail.height())
+        self.log_text.itemSelectionChanged.connect(show_detail)
         return card
 
     def _build_hidden_config_fields(self) -> QWidget:
@@ -1200,8 +1439,7 @@ class BiliPulseWindow(QMainWindow):
 
         self.token_edit = self._line_edit("请输入 Bot Token")
         self.chat_id_edit = self._line_edit("请输入 Chat ID")
-        self.youtube_text = self._text_edit("每行一个，支持频道 ID、频道链接、@handle|备注。")
-        self.cookie_text = self._text_edit("平时可以留空，遇到风控或需要手动校验时再填。")
+        self.cookie_text = self._text_edit("关闭自动读取后，在这里填写 B 站登录 Cookie。")
         self.export_dir_edit = self._line_edit("请选择导出目录")
         self.export_dir_edit.setReadOnly(True)
         self.select_export_dir_button = self._button("选择目录", "accent", self.select_export_dir, compact=True)
@@ -1215,7 +1453,6 @@ class BiliPulseWindow(QMainWindow):
         for widget in (
             self.token_edit,
             self.chat_id_edit,
-            self.youtube_text,
             self.cookie_text,
             self.export_dir_edit,
             self.select_export_dir_button,
@@ -1358,10 +1595,111 @@ class BiliPulseWindow(QMainWindow):
         self._resize_up_table_columns()
 
     def _add_source_target(self) -> None:
-        if self.source_tabs.currentIndex() == 1:
+        tab_index = self.source_tabs.currentIndex()
+        if tab_index == 2:
+            self._edit_youtube_target()
+        elif tab_index == 1:
             self._edit_steam_target()
         else:
             self.add_up_target()
+
+    def _edit_youtube_target(self, row: int | None = None) -> None:
+        if self._busy:
+            return
+        if not self.youtube_editor.isHidden():
+            self.youtube_ref_edit.setFocus()
+            return
+
+        target = self._youtube_targets[row] if row is not None else YouTubeTarget("")
+        self._youtube_edit_row = row
+        self._youtube_removal_confirmed = False
+        self.youtube_ref_edit.setText(target.channel_ref)
+        self.youtube_label_edit.setText(target.label)
+        self.youtube_remove_button.setText("移除")
+        self.youtube_remove_button.setVisible(row is not None)
+        self.youtube_editor_hint.clear()
+        self.youtube_table.setEnabled(False)
+        self.youtube_editor.show()
+        self.youtube_ref_edit.setFocus()
+
+    def _close_youtube_editor(self) -> None:
+        self.youtube_editor.hide()
+        self.youtube_table.setEnabled(True)
+
+    def _save_youtube_target(self) -> None:
+        row = self._youtube_edit_row
+        raw_ref = self.youtube_ref_edit.text().strip()
+        previous_ref = self._youtube_targets[row].channel_ref if row is not None else None
+        try:
+            ref = raw_ref if raw_ref == previous_ref else normalize_youtube_channel_ref(raw_ref)
+            if any(i != row and target.channel_ref.casefold() == ref.casefold()
+                   for i, target in enumerate(self._youtube_targets)):
+                raise ValueError("这个频道已经在列表中。")
+        except ValueError as exc:
+            self.youtube_editor_hint.setText(str(exc))
+            self.youtube_ref_edit.setFocus()
+            return
+
+        target = YouTubeTarget(ref, self.youtube_label_edit.text().strip())
+        if row is None:
+            row = len(self._youtube_targets)
+            self._youtube_targets.append(target)
+        else:
+            self._youtube_targets[row] = target
+        self._close_youtube_editor()
+        self._refresh_youtube_table(row)
+        self._refresh_summary()
+        self._schedule_config_autosave()
+
+    def _remove_youtube_target(self) -> None:
+        row = self._youtube_edit_row
+        if row is None:
+            return
+        if not self._youtube_removal_confirmed:
+            self._youtube_removal_confirmed = True
+            self.youtube_remove_button.setText("确认移除")
+            self.youtube_editor_hint.setText("再次点击确认移除该频道。")
+            return
+
+        self._youtube_targets.pop(row)
+        self._close_youtube_editor()
+        self._refresh_youtube_table(min(row, len(self._youtube_targets) - 1))
+        self._refresh_summary()
+        self._schedule_config_autosave()
+
+    def _refresh_youtube_table(self, selected_row: int | None = None) -> None:
+        table = self.youtube_table
+        table.setRowCount(0)
+        table.setRowCount(len(self._youtube_targets))
+        for row, target in enumerate(self._youtube_targets):
+            for column, value in enumerate((target.label or target.channel_ref, target.channel_ref)):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                table.setItem(row, column, item)
+            cell = QWidget()
+            cell.setObjectName("tableActionCell")
+            buttons = QHBoxLayout(cell)
+            buttons.setContentsMargins(4, 7, 4, 7)
+            edit = self._button("编辑", "ghost", lambda checked=False, r=row: self._edit_youtube_target(r), compact=True)
+            edit.setObjectName("tableActionButton")
+            buttons.addWidget(edit)
+            table.setCellWidget(row, 2, cell)
+            table.setRowHeight(row, 52)
+        self._filter_youtube_targets(self.search_edit.text().casefold().split())
+        if selected_row is not None and 0 <= selected_row < table.rowCount() and not table.isRowHidden(selected_row):
+            table.selectRow(selected_row)
+            table.scrollToItem(table.item(selected_row, 0), QAbstractItemView.ScrollHint.PositionAtCenter)
+
+    def _filter_youtube_targets(self, terms: list[str]) -> None:
+        visible = 0
+        for row, target in enumerate(self._youtube_targets):
+            index = build_search_index(f"{target.label} {target.channel_ref}") if terms else ""
+            matches = all(term in index for term in terms)
+            self.youtube_table.setRowHidden(row, not matches)
+            visible += matches
+        empty_message = "没有匹配的 YouTube 频道" if self._youtube_targets else "暂无 YouTube 频道，点击「添加」开始监控。"
+        self.youtube_empty_label.setText(empty_message)
+        self.youtube_empty_label.setVisible(visible == 0)
 
     def _edit_steam_target(self, row: int | None = None) -> None:
         if self._busy:
@@ -1899,6 +2237,8 @@ class BiliPulseWindow(QMainWindow):
                 if name_item:
                     text += " " + (name_item.data(Qt.ItemDataRole.UserRole) or "")
                 self.steam_table.setRowHidden(row, bool(keyword and keyword not in build_search_index(text)))
+        if hasattr(self, "youtube_table"):
+            self._filter_youtube_targets(keyword.split())
 
     def _toggle_cookie_mode(self) -> None:
         self.browser_cookie_checkbox.setChecked(not self.browser_cookie_checkbox.isChecked())
@@ -2619,13 +2959,8 @@ class BiliPulseWindow(QMainWindow):
     def _load_config_to_ui(self) -> None:
         self.token_edit.setText(self.config.bot_token)
         self.chat_id_edit.setText(self.config.chat_id)
+        self._refresh_youtube_table()
         self.up_text.setPlainText("\n".join(self._serialize_up_target_line(item) for item in self.config.up_targets))
-        self.youtube_text.setPlainText(
-            "\n".join(
-                f"{item.channel_ref}|{item.label}" if item.label else item.channel_ref
-                for item in self.config.youtube_targets
-            )
-        )
         self.cookie_text.setPlainText(self.config.bili_cookie)
         self.browser_cookie_checkbox.setChecked(self.config.use_browser_cookie)
         self.auto_hours_spin.setValue(self.config.auto_check_hours)
@@ -2636,6 +2971,9 @@ class BiliPulseWindow(QMainWindow):
         self.steam_gap_min_spin.setValue(self.config.steam_request_interval_seconds_min)
         self.steam_gap_max_spin.setValue(self.config.steam_request_interval_seconds_max)
         self.message_interval_spin.setValue(getattr(self.config, "message_interval_seconds", 1.5))
+        self.auto_exit_checkbox.setChecked(self.config.auto_exit_on_success)
+        self.result_toast_seconds_spin.setValue(self.config.result_toast_seconds)
+        self.auto_copy_checkbox.setChecked(self.config.auto_copy_on_select)
         self.export_dir_edit.setText(self.config.export_dir)
         self._refresh_steam_table()
         self._set_status_text("等待操作")
@@ -2643,7 +2981,7 @@ class BiliPulseWindow(QMainWindow):
 
     def _refresh_summary(self) -> None:
         bili_count = self._count_up_targets()
-        youtube_count = self._count_youtube_targets()
+        youtube_count = len(self._youtube_targets)
         steam_count = sum(t.enabled for t in self._steam_targets)
         count = bili_count + youtube_count + steam_count
         auto_text = "已关闭" if self.auto_hours_spin.value() == 0 else f"每 {int(self.auto_hours_spin.value())} 小时"
@@ -2720,20 +3058,6 @@ class BiliPulseWindow(QMainWindow):
                     count += 1
         return count
 
-    def _count_youtube_targets(self) -> int:
-        count = 0
-        seen: set[str] = set()
-        for raw_line in self.youtube_text.toPlainText().splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            channel_ref = line.split("|", 1)[0].strip()
-            key = channel_ref.casefold()
-            if channel_ref and key not in seen:
-                seen.add(key)
-                count += 1
-        return count
-
     def _setup_logger(self) -> logging.Logger:
         logger = logging.getLogger(APP_NAME)
         logger.setLevel(logging.INFO)
@@ -2794,6 +3118,11 @@ class BiliPulseWindow(QMainWindow):
 
     def clear_log_view(self) -> None:
         self.log_text.clear()
+
+    def _set_auto_copy_on_select(self, enabled: bool) -> None:
+        self._selection_auto_copy.set_enabled(enabled)
+        self.config.auto_copy_on_select = enabled
+        self._schedule_config_autosave()
 
     def _schedule_config_autosave(self) -> None:
         if not self._autosave_ready:
@@ -2859,7 +3188,7 @@ class BiliPulseWindow(QMainWindow):
         self.check_updates()
 
     def stop_current_check(self) -> None:
-        if not self._busy or self._worker is None or self._worker._action not in ("check", "check_bili", "check_steam", "recent"):
+        if not self._busy or self._worker is None or self._worker._action not in FETCH_LABELS:
             return
         self._worker.stop()
         self.stop_check_button.setEnabled(False)
@@ -2923,6 +3252,8 @@ class BiliPulseWindow(QMainWindow):
                 },
                 "push_settings": {
                     "auto_check_hours": config.auto_check_hours,
+                    "auto_exit_on_success": config.auto_exit_on_success,
+                    "result_toast_seconds": config.result_toast_seconds,
                     "fetch_count": config.fetch_count,
                     "first_sync_count": config.first_sync_count,
                     "request_interval_seconds_min": config.request_interval_seconds_min,
@@ -2952,14 +3283,14 @@ class BiliPulseWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "导出失败", str(exc))
 
-    def _read_browser_cookie_header(self, *, show_errors: bool) -> str | None:
+    def _read_browser_cookie_header(self) -> str | None:
         try:
             from bili_client import BrowserCookieReadError, export_browser_cookie_header
 
             cookie_header = export_browser_cookie_header()
         except BrowserCookieReadError as exc:
             message = str(exc)
-            if show_errors and (not self._is_running_as_admin()) and "Cookie 数据库当前被占用" in message:
+            if not self._is_running_as_admin() and "Cookie 数据库当前被占用" in message:
                 should_restart = QMessageBox.question(
                     self,
                     "需要管理员权限",
@@ -2970,23 +3301,14 @@ class BiliPulseWindow(QMainWindow):
                 if should_restart == QMessageBox.StandardButton.Yes:
                     self.relaunch_as_admin()
                 return None
-            if show_errors:
-                QMessageBox.critical(self, "读取失败", message)
-            else:
-                self.log(f"检查前自动读取浏览器 Cookie 失败：{message}，将继续使用当前 Cookie。")
+            QMessageBox.critical(self, "读取失败", message)
             return None
         except Exception as exc:
-            if show_errors:
-                QMessageBox.critical(self, "读取失败", f"读取浏览器 Cookie 失败：{exc}")
-            else:
-                self.log(f"检查前自动读取浏览器 Cookie 失败：{exc}，将继续使用当前 Cookie。")
+            QMessageBox.critical(self, "读取失败", f"读取浏览器 Cookie 失败：{exc}")
             return None
 
         if not cookie_header:
-            if show_errors:
-                QMessageBox.warning(self, "未读取到 Cookie", "没有从浏览器中读到 B 站 Cookie，请确认浏览器已经登录 B 站。")
-            else:
-                self.log("检查前没有从浏览器读取到 B 站 Cookie，将继续使用当前 Cookie。")
+            QMessageBox.warning(self, "未读取到 Cookie", "没有从浏览器中读到 B 站登录 Cookie，请先在浏览器登录 B 站。")
             return None
 
         return cookie_header
@@ -2996,12 +3318,8 @@ class BiliPulseWindow(QMainWindow):
         self._set_status_text(status_text)
         self.log(log_message)
 
-    def _handle_cookie_refreshed(self, cookie_header: str) -> None:
-        self.cookie_text.setPlainText(cookie_header)
-        self.log("检查前已自动读取浏览器 Cookie。")
-
     def fill_browser_cookie(self) -> bool:
-        cookie_header = self._read_browser_cookie_header(show_errors=True)
+        cookie_header = self._read_browser_cookie_header()
         if not cookie_header:
             return False
         self._apply_browser_cookie_header(
@@ -3052,40 +3370,55 @@ class BiliPulseWindow(QMainWindow):
             config.save()
             self.config = config
         except Exception as exc:
-            self._set_status_text("配置有误")
-            self.log_error(f"任务未开始：配置有误，已跳过本次操作。{exc}")
+            detail = f"任务未开始，配置有误。{exc}"
+            if action in FETCH_LABELS:
+                self._show_fetch_result("failure", detail)
+            else:
+                self._set_status_text("配置有误")
+                self.log_error(detail)
             return
 
         self._busy = True
         self.auto_timer.stop()
         self._set_controls_enabled(False)
         self._set_status_text(status)
+        self._fetch_completion = None
+        if self._fetch_toast is not None:
+            self._fetch_toast.hide()
         self._worker = WorkerThread(config, action)
-        self.stop_check_button.setEnabled(action in ("check", "check_bili", "check_steam", "recent"))
-        self._worker.cookie_refreshed.connect(self._handle_cookie_refreshed)
+        self.stop_check_button.setEnabled(action in FETCH_LABELS)
         self._worker.log_message.connect(self.log)
         self._worker.error_message.connect(self.log_error)
         self._worker.task_done.connect(self._handle_task_done)
         self._worker.task_error.connect(self._handle_task_error)
+        self._worker.fetch_done.connect(self._remember_fetch_result)
         self._worker.finished.connect(self._handle_worker_finished)
         self._worker.start()
 
     def _handle_task_done(self, message: str) -> None:
         self._set_status_text(message)
         self.log(message)
-        self._refresh_summary()
-        self._refresh_retry_button()
-        self._schedule_auto_check(log_message=False)
 
     def _handle_task_error(self, message: str) -> None:
-        is_bili_risk = message.startswith("__BILI_RISK__")
-        clean_message = message.removeprefix("__BILI_RISK__")
-        self._set_status_text("B站风控" if is_bili_risk else "任务失败")
-        self.log_error(f"任务失败：{clean_message}")
-        if is_bili_risk:
-            QMessageBox.critical(self, "B站风控", clean_message)
-        self._refresh_retry_button()
-        self._schedule_auto_check(log_message=False)
+        self._set_status_text("任务失败")
+        self.log_error(f"任务失败：{message}")
+
+    def _remember_fetch_result(self, status: str, detail: str) -> None:
+        self._fetch_completion = (status, detail)
+
+    def _show_fetch_result(self, status: str, detail: str, *, show_toast: bool = True) -> None:
+        title, marker, color, background = FETCH_RESULT_STYLES[status]
+        message = f"{title} · {detail}"
+        self._set_status_text(title)
+        self.logger.log(logging.WARNING if status in ("incomplete", "failure") else logging.INFO, message)
+        self.log_text.append_message(message, color=color, background=background, marker=marker)
+
+        if show_toast:
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is not None:
+                if self._fetch_toast is None:
+                    self._fetch_toast = FetchResultToast()
+                self._fetch_toast.present(status, detail, screen, self.config.result_toast_seconds)
 
     def _handle_worker_finished(self) -> None:
         self._busy = False
@@ -3098,17 +3431,28 @@ class BiliPulseWindow(QMainWindow):
         self._refresh_steam_table()
         self._refresh_summary()
 
+        completion = self._fetch_completion
+        self._fetch_completion = None
+        if completion is not None:
+            status, detail = completion
+            auto_exit = status == "success" and self.config.auto_exit_on_success and self.youtube_editor.isHidden()
+            self._show_fetch_result(status, detail, show_toast=not auto_exit)
+            if auto_exit:
+                self.exit_application()
+                return
+        self._schedule_auto_check(log_message=False)
+
     def _collect_config(self, require_targets: bool) -> AppConfig:
         targets = self._parse_targets(self.up_text.toPlainText())
-        youtube_targets = self._parse_youtube_targets(self.youtube_text.toPlainText())
-        if require_targets and not targets and not youtube_targets and not any(t.enabled for t in self._steam_targets):
+        if require_targets and not targets and not self._youtube_targets and not any(t.enabled for t in self._steam_targets):
             raise ValueError("请至少填写一个 B站 UP、YouTube 频道或 Steam 游戏。")
 
+        self.result_toast_seconds_spin.interpretText()
         return AppConfig(
             bot_token=self.token_edit.text().strip(),
             chat_id=self.chat_id_edit.text().strip(),
             up_targets=targets,
-            youtube_targets=youtube_targets,
+            youtube_targets=list(self._youtube_targets),
             steam_targets=list(self._steam_targets),
             bili_cookie=self.cookie_text.toPlainText().strip(),
             use_browser_cookie=self.browser_cookie_checkbox.isChecked(),
@@ -3121,6 +3465,9 @@ class BiliPulseWindow(QMainWindow):
             steam_request_interval_seconds_max=round(max(self.steam_gap_min_spin.value(), self.steam_gap_max_spin.value()), 1),
             message_interval_seconds=round(self.message_interval_spin.value(), 1),
             export_dir=self.export_dir_edit.text().strip(),
+            auto_exit_on_success=self.auto_exit_checkbox.isChecked(),
+            result_toast_seconds=self.result_toast_seconds_spin.value(),
+            auto_copy_on_select=self.auto_copy_checkbox.isChecked(),
         )
 
     def _parse_targets(self, raw_text: str) -> list[UpTarget]:
@@ -3137,27 +3484,6 @@ class BiliPulseWindow(QMainWindow):
                 continue
             seen.add(uid)
             targets.append(UpTarget(uid=uid, label=label, enabled=enabled))
-        return targets
-
-    def _parse_youtube_targets(self, raw_text: str):
-        from settings import YouTubeTarget
-
-        targets: list[YouTubeTarget] = []
-        seen: set[str] = set()
-        for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            channel_ref, label = (line.split("|", 1) + [""])[:2] if "|" in line else (line, "")
-            channel_ref = channel_ref.strip()
-            label = label.strip()
-            key = channel_ref.casefold()
-            if not channel_ref:
-                raise ValueError(f"第 {line_no} 行 YouTube 频道标识为空。")
-            if key in seen:
-                continue
-            seen.add(key)
-            targets.append(YouTubeTarget(channel_ref=channel_ref, label=label))
         return targets
 
     def _schedule_auto_check(self, log_message: bool) -> None:
@@ -3197,6 +3523,8 @@ class BiliPulseWindow(QMainWindow):
             self.clear_log_button,
             self.add_up_button,
             self.cookie_mode_button,
+            self.auto_exit_checkbox,
+            self.youtube_editor,
         ]
         steppers = [
             self.auto_hours_spin,
@@ -3207,6 +3535,7 @@ class BiliPulseWindow(QMainWindow):
             self.steam_gap_min_spin,
             self.steam_gap_max_spin,
             self.message_interval_spin,
+            self.result_toast_seconds_spin,
         ]
         for button in buttons:
             button.setEnabled(enabled)
@@ -3225,31 +3554,6 @@ class BiliPulseWindow(QMainWindow):
             return bool(ctypes.windll.shell32.IsUserAnAdmin())
         except Exception:
             return False
-
-    def _acquire_single_instance(self) -> bool:
-        mutex_name = "Global\\PushToTelegram.SingleInstance"
-        handle = ctypes.windll.kernel32.CreateMutexW(None, False, mutex_name)
-        if not handle:
-            return True
-        self._mutex_handle = handle
-        already_exists = ctypes.windll.kernel32.GetLastError() == 183
-        if already_exists:
-            self._release_single_instance()
-            return False
-        return True
-
-    def _release_single_instance(self) -> None:
-        if self._mutex_handle:
-            ctypes.windll.kernel32.CloseHandle(self._mutex_handle)
-            self._mutex_handle = None
-
-    def _activate_existing_instance(self) -> None:
-        if sys.platform != "win32":
-            return
-        hwnd = ctypes.windll.user32.FindWindowW(None, APP_WINDOW_TITLE)
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 9)
-            ctypes.windll.user32.SetForegroundWindow(hwnd)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
@@ -3289,8 +3593,9 @@ class BiliPulseWindow(QMainWindow):
 
     def exit_application(self) -> None:
         self._save_config_silent()
+        if self._fetch_toast is not None:
+            self._fetch_toast.hide()
         self._dispose_tray()
-        self._release_single_instance()
         QApplication.instance().quit()
 
     def _dispose_tray(self) -> None:
@@ -3354,7 +3659,19 @@ class BiliPulseWindow(QMainWindow):
         return icon_path, brand_logo_path, check_icon_path
 
 
-def main() -> None:
+def main(launch: tuple[bool, bool | None] | None = None) -> None:
+    login_start, silent = launch if launch is not None else windows_startup.wait_for_login_start(sys.argv[1:])
+    if silent is None:
+        return
+    with windows_startup.single_instance() as primary:
+        if not primary:
+            if not login_start:
+                windows_startup.activate_existing(APP_WINDOW_TITLE)
+            return
+        _run_desktop(silent)
+
+
+def _run_desktop(silent: bool) -> None:
     enable_high_dpi()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_WINDOW_TITLE)
@@ -3367,11 +3684,12 @@ def main() -> None:
     app.setFont(app_font)
 
     window = BiliPulseWindow()
-    if getattr(window, "_already_running", False):
-        return
-    window.showMaximized()
+    if silent and window.tray_icon is not None:
+        window.winId()  # 保留可供手动双击唤回的原生窗口。
+    else:
+        window.showMaximized()
     sys.exit(app.exec())
 
 
 if __name__ == "__main__":
-    main()
+    main(_login_launch)
